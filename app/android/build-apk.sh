@@ -8,7 +8,11 @@ apk_dir=${1:-"$project_dir/build/android"}
 mkdir -p "$apk_dir"
 apk_dir=$(cd "$apk_dir" && pwd)
 native_dir=${LUNACORE_ANDROID_NATIVE_DIR:-"$apk_dir/native"}
-app_version=2.0.3
+app_version=$(sed -n 's/^project(LunaONE VERSION \([^ ]*\).*/\1/p' "$project_dir/CMakeLists.txt")
+if [[ -z "$app_version" ]]; then
+    printf 'Could not read the LunaONE version from CMakeLists.txt\n' >&2
+    exit 1
+fi
 
 : "${ANDROID_HOME:?Set ANDROID_HOME to the Android SDK directory}"
 : "${JAVA_HOME:?Set JAVA_HOME to a JDK 17 directory}"

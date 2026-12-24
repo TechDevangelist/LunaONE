@@ -161,6 +161,10 @@ std::string_view UpdateAssetSuffix()
     return "-FreeBSD-amd64.tar.gz";
 #elif defined(__linux__) && !defined(__GLIBC__) && defined(__aarch64__)
     return "-Linux-Alpine-arm64.tar.gz";
+#elif defined(__linux__) && defined(__aarch64__)
+    return "-Linux-arm64.AppImage";
+#elif defined(__linux__) && (defined(__x86_64__) || defined(__amd64__))
+    return "-Linux-amd64.AppImage";
 #else
     return {};
 #endif
