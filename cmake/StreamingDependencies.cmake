@@ -20,7 +20,9 @@ function(lunaone_streaming_dependencies)
     target_compile_options(srtp2 PRIVATE "$<$<C_COMPILER_ID:AppleClang>:-Wno-error=shorten-64-to-32>")
     if(WIN32)
         # Winsock's ntohl returns unsigned long, which libsrtp logs with %x.
-        target_compile_options(srtp2 PRIVATE "$<$<C_COMPILER_ID:Clang,GNU>:-Wno-error=format>")
+        target_compile_options(srtp2 PRIVATE
+            "$<$<C_COMPILER_ID:Clang,GNU>:-Wno-error=format>"
+            "$<$<C_COMPILER_ID:Clang,GNU>:-Wno-error=format-extra-args>")
     endif()
 endfunction()
 lunaone_streaming_dependencies()
