@@ -188,6 +188,8 @@ fs::path Payload(const fs::path& folder)
     const auto app = folder / "LunaONE.app";
     return fs::is_regular_file(app / "Contents" / "MacOS" / "LunaONE") ? app : fs::path {};
 #else
+    if (fs::is_regular_file(folder / "LunaONE"))
+        return folder;
     for (const auto& entry : fs::directory_iterator(folder))
         if (entry.is_directory() && entry.path().filename().string().starts_with("LunaONE-V") &&
             fs::is_regular_file(entry.path() / ProgramName))
@@ -370,7 +372,16 @@ void InstallUpdate(const UpdateInfo& update)
             file.write(data.data(), static_cast<std::streamsize>(data.size()));
             if (!file) Fail();
         }
-        Extract(archive, work / "files");
+        if (archive.extension() == ".AppImage")
+        {
+            const auto appimage = work / "files" / "LunaONE";
+            fs::rename(archive, appimage);
+            fs::permissions(appimage, fs::perms(0755));
+        }
+        else
+        {
+            Extract(archive, work / "files");
+        }
         const auto payload = Payload(work / "files");
         if (payload.empty()) Fail();
         Replace(payload, target, work);

@@ -10,23 +10,40 @@ permissions:
   contents: write
 
 jobs:
-  linux:
-    name: Package Linux ${{ matrix.arch }}
+  package:
+    name: Package ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - arch: amd64
+          - name: Linux amd64
+            platform: linux
+            arch: amd64
             runner: ubuntu-24.04
-          - arch: arm64
+          - name: Linux arm64
+            platform: linux
+            arch: arm64
             runner: ubuntu-24.04-arm
+          - name: Android
+            platform: android
+            arch: arm64-v8a
+            runner: ubuntu-24.04
+          - name: macOS universal
+            platform: macos
+            arch: universal
+            runner: macos-14
+          - name: Windows x64
+            platform: windows
+            arch: x64
+            runner: windows-2022
 
     steps:
       - name: Check out
         uses: actions/checkout@v4
 
       - name: Install Linux build dependencies
+        if: matrix.platform == 'linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -35,44 +52,151 @@ jobs:
             libavcodec-dev libavutil-dev libswscale-dev \
             fuse libfuse2 file wget imagemagick
 
-      - name: Configure
+      - name: Configure Linux
+        if: matrix.platform == 'linux'
         run: cmake --preset linux
 
-      - name: Build
+      - name: Build Linux
+        if: matrix.platform == 'linux'
         run: cmake --build --preset linux
 
-      - name: Test
+      - name: Test Linux
+        if: matrix.platform == 'linux'
         run: ctest --preset linux
 
-      - name: Package AppImage
+      - name: Package Linux AppImage
+        if: matrix.platform == 'linux'
         run: scripts/package-appimage.sh "${{ matrix.arch }}"
 
       - name: Upload release artifact
+        if: matrix.platform == 'linux'
         uses: actions/upload-artifact@v4
         with:
           name: LunaONE-Linux-${{ matrix.arch }}
           path: dist/*.AppImage
           if-no-files-found: error
 
+      - name: Set up Android Java
+        if: matrix.platform == 'android'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        if: matrix.platform == 'android'
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android NDK
+        if: matrix.platform == 'android'
+        run: sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0" "ndk;28.2.13676358"
+
+      - name: Build Android APK
+        if: matrix.platform == 'android'
+        run: |
+          export ANDROID_HOME="$ANDROID_SDK_ROOT"
+          export ANDROID_NDK_HOME="$ANDROID_SDK_ROOT/ndk/28.2.13676358"
+          app/android/build-apk.sh
+
+      - name: Upload Android release artifact
+        if: matrix.platform == 'android'
+        uses: actions/upload-artifact@v4
+        with:
+          name: LunaONE-Android
+          path: build/android/*.apk
+          if-no-files-found: error
+
+      - name: Configure macOS
+        if: matrix.platform == 'macos'
+        run: cmake --preset macos-universal
+
+      - name: Build macOS
+        if: matrix.platform == 'macos'
+        run: cmake --build --preset macos-universal --config Release
+
+      - name: Test macOS
+        if: matrix.platform == 'macos'
+        run: ctest --preset macos-universal --config Release
+
+      - name: Package macOS
+        if: matrix.platform == 'macos'
+        run: |
+          mkdir -p dist
+          version="$(sed -n 's/^project(LunaONE VERSION \([^ ]*\).*/\1/p' CMakeLists.txt)"
+          app="$(find build/macos-universal -type d -name LunaONE.app -print -quit)"
+          test -n "$app"
+          ditto -c -k --sequesterRsrc --keepParent "$app" "dist/LunaONE-V${version}-macOS-universal.zip"
+
+      - name: Upload macOS release artifact
+        if: matrix.platform == 'macos'
+        uses: actions/upload-artifact@v4
+        with:
+          name: LunaONE-macOS
+          path: dist/*.zip
+          if-no-files-found: error
+
+      - name: Set up MSYS2
+        if: matrix.platform == 'windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: mingw64
+          update: true
+          install: >-
+            mingw-w64-x86_64-toolchain
+            mingw-w64-x86_64-cmake
+            mingw-w64-x86_64-ninja
+            mingw-w64-x86_64-curl
+            mingw-w64-x86_64-zip
+
+      - name: Build Windows
+        if: matrix.platform == 'windows'
+        shell: msys2 {0}
+        run: |
+          cmake -S . -B build/windows -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DLUNACORE_BUILD_WINDOWS_APP=ON \
+            -DBUILD_TESTING=ON
+          cmake --build build/windows --parallel 6
+          ctest --test-dir build/windows --output-on-failure
+
+      - name: Package Windows
+        if: matrix.platform == 'windows'
+        shell: msys2 {0}
+        run: |
+          mkdir -p dist
+          version="$(sed -n 's/^project(LunaONE VERSION \([^ ]*\).*/\1/p' CMakeLists.txt)"
+          cd build/windows
+          dlls="$(find . -maxdepth 1 -type f -name '*.dll' -printf '%f ')"
+          zip -j ../../dist/LunaONE-V${version}-Windows-x64.zip LunaONE.exe LunaONE-cli.exe LunaONE.png $dlls
+
+      - name: Upload Windows release artifact
+        if: matrix.platform == 'windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: LunaONE-Windows-x64
+          path: dist/*.zip
+          if-no-files-found: error
+
   publish:
     name: Publish GitHub release
-    needs: linux
+    needs: package
     runs-on: ubuntu-24.04
     steps:
       - name: Check out
         uses: actions/checkout@v4
 
-      - name: Download AppImages
+      - name: Download release artifacts
         uses: actions/download-artifact@v4
         with:
-          pattern: LunaONE-Linux-*
+          pattern: LunaONE-*
           path: dist
           merge-multiple: true
 
       - name: Generate checksums
         run: |
           cd dist
-          sha256sum *.AppImage > SHA256SUMS.txt
+          sha256sum * > SHA256SUMS.txt
+          sed -i '/SHA256SUMS.txt/d' SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
 
       - name: Create or update release
@@ -80,10 +204,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
-            gh release upload "${GITHUB_REF_NAME}" dist/*.AppImage dist/SHA256SUMS.txt --clobber
+            gh release upload "${GITHUB_REF_NAME}" dist/* dist/SHA256SUMS.txt --clobber
           else
             gh release create "${GITHUB_REF_NAME}" \
               --title "LunaONE ${GITHUB_REF_NAME}" \
               --generate-notes \
-              dist/*.AppImage dist/SHA256SUMS.txt
+              dist/* dist/SHA256SUMS.txt
           fi

@@ -8,7 +8,11 @@ apk_dir=${1:-"$project_dir/build/android"}
 mkdir -p "$apk_dir"
 apk_dir=$(cd "$apk_dir" && pwd)
 native_dir=${LUNACORE_ANDROID_NATIVE_DIR:-"$apk_dir/native"}
-app_version=2.1
+app_version=$(sed -n 's/^project(LunaONE VERSION \([^ ]*\).*/\1/p' "$project_dir/CMakeLists.txt")
+if [[ -z "$app_version" ]]; then
+    printf 'Could not read the LunaONE version from CMakeLists.txt\n' >&2
+    exit 1
+fi
 # LUNAONE_ANDROID_EDITION=psportal builds the PlayStation Portal APK: the same
 # app, with a manifest flag that MainActivity reads (TvUi.portal).
 edition=${LUNAONE_ANDROID_EDITION:-}
