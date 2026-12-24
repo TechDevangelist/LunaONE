@@ -38,7 +38,7 @@ Play the way you like:
 | --- | --- |
 | Mac (Apple Silicon and Intel, macOS 13+) | `LunaONE-V2.1-macOS-universal.zip` |
 | Windows 10/11 | `LunaONE-V2.1-Windows-x64.zip` or `LunaONE-V2.1-Windows-arm64.zip` |
-| Linux (ARM64) | `LunaONE-V2.1-Linux-Alpine-arm64.tar.gz` |
+| Linux (AMD64 or ARM64) | `LunaONE-V2.1-Linux-amd64.AppImage` or `LunaONE-V2.1-Linux-arm64.AppImage` |
 | FreeBSD 14.4+ and 15 | `LunaONE-V2.1-FreeBSD-amd64.tar.gz` or `LunaONE-V2.1-FreeBSD-aarch64.tar.gz` |
 | Android 8+ phones and tablets, Google TV | `LunaONE-V2.1-GoogleDevices-Android-GoogleTV.apk` |
 | PlayStation Portal (Android edition for the Portal) | `LunaONE-V2.1-Android-PSPortal.apk`, see [docs/PLAYSTATION.md](docs/PLAYSTATION.md) |

@@ -4,6 +4,13 @@ The desktop CLI supports Amazon device sign-in, catalog exploration, and Luna se
 
 ## Linux
 
+GitHub releases provide native AppImages for AMD64 and ARM64:
+
+- `LunaONE-V2.0.3-Linux-amd64.AppImage`
+- `LunaONE-V2.0.3-Linux-arm64.AppImage`
+
+Download the AppImage for the computer's architecture, make it executable, and run it. The AppImage builds require a compatible Linux glibc installation.
+
 Use CMake 3.25 or newer, Ninja, a C++20 compiler and the development packages for libcurl, GTK 3, SDL2 and FFmpeg. The Linux preset builds `LunaONE::Core` and `LunaONE::Stream`.
 
 ```sh
