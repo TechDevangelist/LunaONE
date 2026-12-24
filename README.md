@@ -38,7 +38,7 @@ Play the way you like:
 | --- | --- |
 | Mac (Apple Silicon and Intel, macOS 13+) | `LunaONE-V2.0.2-macOS-universal.zip` |
 | Windows 10/11 | `LunaONE-V2.0.2-Windows-x64.zip` or `LunaONE-V2.0.2-Windows-arm64.zip` |
-| Linux (ARM64) | `LunaONE-V2.0.2-Linux-Alpine-arm64.tar.gz` |
+| Linux (AMD64 or ARM64) | `LunaONE-V2.0.3-Linux-amd64.AppImage` or `LunaONE-V2.0.3-Linux-arm64.AppImage` |
 | FreeBSD 14.4+ and 15 | `LunaONE-V2.0.2-FreeBSD-amd64.tar.gz` or `LunaONE-V2.0.2-FreeBSD-aarch64.tar.gz` |
 | Android 8+, Google TV | `LunaONE-V2.0.2-Android-GoogleTV.apk` |
 | iPhone and iPad (iOS 17+) | `LunaONE-V2.0.3-iOS-unsigned.ipa`, installed with AltStore or Sideloadly |
