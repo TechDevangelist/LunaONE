@@ -19,7 +19,8 @@ namespace lunanx::storage
 
 // FAT-backed libnx filesystems may reject rename() when the destination exists.
 // Move the old file aside, install the complete temporary file, then clean up.
-inline bool ReplaceWithTemporaryFile(const std::string& temporary_path, const std::string& destination_path)
+inline bool ReplaceWithTemporaryFile(const std::string& temporary_path, const std::string& destination_path,
+                                     const std::string& contents)
 {
 #if defined(_WIN32)
     const int temporary_length = MultiByteToWideChar(CP_UTF8, 0, temporary_path.c_str(), -1, nullptr, 0);
@@ -44,6 +45,20 @@ inline bool ReplaceWithTemporaryFile(const std::string& temporary_path, const st
     DeleteFileW(destination.c_str());
     if (MoveFileW(temporary.c_str(), destination.c_str()))
         return true;
+
+    // Some MinGW builds cannot replace a file that is still represented by
+    // the CRT's cached metadata. Fall back to a direct destination rewrite.
+    std::ofstream direct(destination_path, std::ios::binary | std::ios::trunc);
+    if (direct.is_open())
+    {
+        direct << contents;
+        if (direct.good())
+        {
+            direct.close();
+            std::remove(temporary_path.c_str());
+            return true;
+        }
+    }
     std::remove(temporary_path.c_str());
     return false;
 #else
@@ -87,7 +102,7 @@ inline bool WriteFileAtomically(const std::string& path, const std::string& cont
         if (!stream.good())
             return false;
     }
-    return storage::ReplaceWithTemporaryFile(temporary_path, path);
+    return storage::ReplaceWithTemporaryFile(temporary_path, path, contents);
 }
 
 } // namespace lunanx
