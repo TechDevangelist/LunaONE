@@ -169,14 +169,16 @@ void RecordRecentGame(const Game& game)
     std::unique_ptr<json_t, decltype(&json_decref)> root(json_array(), &json_decref);
     for (const auto& entry : games)
     {
-        json_array_append_new(root.get(), json_pack(
-            "{s:s, s:s, s:s, s:s, s:s, s:s}",
-            "asin", entry.asin.c_str(),
-            "game_id", entry.game_id.c_str(),
-            "title", entry.title.c_str(),
-            "page_uri", entry.page_uri.c_str(),
-            "image_portrait", entry.image_portrait.c_str(),
-            "image_landscape", entry.image_landscape.c_str()));
+        json_t* item = json_object();
+        if (!item)
+            continue;
+        json_object_set_new(item, "asin", json_string(entry.asin.c_str()));
+        json_object_set_new(item, "game_id", json_string(entry.game_id.c_str()));
+        json_object_set_new(item, "title", json_string(entry.title.c_str()));
+        json_object_set_new(item, "page_uri", json_string(entry.page_uri.c_str()));
+        json_object_set_new(item, "image_portrait", json_string(entry.image_portrait.c_str()));
+        json_object_set_new(item, "image_landscape", json_string(entry.image_landscape.c_str()));
+        json_array_append_new(root.get(), item);
     }
     char* text = json_dumps(root.get(), JSON_INDENT(1));
     if (!text)
