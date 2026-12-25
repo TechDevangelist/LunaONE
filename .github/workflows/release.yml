@@ -158,7 +158,7 @@ jobs:
         run: cmake --build --preset macos-universal --config Release
 
       - name: Test macOS
-        run: ctest --preset macos-universal --config Release
+        run: ctest --preset macos-universal
 
       - name: Package macOS
         run: |
