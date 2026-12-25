@@ -40,6 +40,10 @@ inline bool ReplaceWithTemporaryFile(const std::string& temporary_path, const st
     if (MoveFileExW(temporary.c_str(), destination.c_str(),
                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
         return true;
+
+    DeleteFileW(destination.c_str());
+    if (MoveFileW(temporary.c_str(), destination.c_str()))
+        return true;
     std::remove(temporary_path.c_str());
     return false;
 #else
