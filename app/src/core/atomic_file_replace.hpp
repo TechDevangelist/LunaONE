@@ -7,6 +7,13 @@
 #include <fstream>
 #include <string>
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace lunanx::storage
 {
 
@@ -14,24 +21,30 @@ namespace lunanx::storage
 // Move the old file aside, install the complete temporary file, then clean up.
 inline bool ReplaceWithTemporaryFile(const std::string& temporary_path, const std::string& destination_path)
 {
-    const std::string backup_path = destination_path + ".bak";
-    std::remove(backup_path.c_str());
-
 #if defined(_WIN32)
-    // MSVC and MinGW do not agree on whether rename() replaces an existing file.
-    // Keep a backup, remove the destination, install the temporary file, and restore
-    // the backup if installation fails.
-    if (std::rename(destination_path.c_str(), backup_path.c_str()) != 0)
-        std::remove(destination_path.c_str());
-    if (std::rename(temporary_path.c_str(), destination_path.c_str()) == 0)
+    const int temporary_length = MultiByteToWideChar(CP_UTF8, 0, temporary_path.c_str(), -1, nullptr, 0);
+    const int destination_length = MultiByteToWideChar(CP_UTF8, 0, destination_path.c_str(), -1, nullptr, 0);
+    if (temporary_length <= 0 || destination_length <= 0)
     {
-        std::remove(backup_path.c_str());
-        return true;
-    }
-    if (std::rename(backup_path.c_str(), destination_path.c_str()) != 0)
         std::remove(temporary_path.c_str());
+        return false;
+    }
+    std::wstring temporary(temporary_length, L'\0');
+    std::wstring destination(destination_length, L'\0');
+    if (MultiByteToWideChar(CP_UTF8, 0, temporary_path.c_str(), -1, temporary.data(), temporary_length) <= 0 ||
+        MultiByteToWideChar(CP_UTF8, 0, destination_path.c_str(), -1, destination.data(), destination_length) <= 0)
+    {
+        std::remove(temporary_path.c_str());
+        return false;
+    }
+    if (MoveFileExW(temporary.c_str(), destination.c_str(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        return true;
+    std::remove(temporary_path.c_str());
     return false;
 #else
+    const std::string backup_path = destination_path + ".bak";
+    std::remove(backup_path.c_str());
     if (std::rename(temporary_path.c_str(), destination_path.c_str()) == 0)
         return true;
 
