@@ -93,6 +93,7 @@ int main()
     assert(games.size() == 10 && games.front().asin == "TEST5");
     std::ifstream saved(test_directory + "/recent_games.json");
     std::string content((std::istreambuf_iterator<char>(saved)), {});
+    saved.close();
     assert(content.find("do-not-persist") == std::string::npos);
 
     Shelf added {"Recently added", "GAMES_ROW", {MakeGame(1)}};
@@ -164,6 +165,7 @@ int main()
     assert(games[1].game_id == id_only.game_id);
     std::ifstream new_saved(test_directory + "/recent_games.json");
     content.assign(std::istreambuf_iterator<char>(new_saved), {});
+    new_saved.close();
     assert(content.find("temporary-navigation-do-not-persist") == std::string::npos);
     assert(content.find("do-not-persist") == std::string::npos);
     // Creating storage is part of recording, even before an account/catalog refresh.
