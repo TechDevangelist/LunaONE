@@ -30,10 +30,6 @@ jobs:
             platform: android
             arch: arm64-v8a
             runner: ubuntu-24.04
-          - name: macOS universal
-            platform: macos
-            arch: universal
-            runner: macos-14
           - name: Windows x64
             platform: windows
             arch: x64
@@ -107,35 +103,6 @@ jobs:
           path: build/android/*.apk
           if-no-files-found: error
 
-      - name: Configure macOS
-        if: matrix.platform == 'macos'
-        run: cmake --preset macos-universal
-
-      - name: Build macOS
-        if: matrix.platform == 'macos'
-        run: cmake --build --preset macos-universal --config Release
-
-      - name: Test macOS
-        if: matrix.platform == 'macos'
-        run: ctest --preset macos-universal --config Release
-
-      - name: Package macOS
-        if: matrix.platform == 'macos'
-        run: |
-          mkdir -p dist
-          version="$(sed -n 's/^project(LunaONE VERSION \([^ ]*\).*/\1/p' CMakeLists.txt)"
-          app="$(find build/macos-universal -type d -name LunaONE.app -print -quit)"
-          test -n "$app"
-          ditto -c -k --sequesterRsrc --keepParent "$app" "dist/LunaONE-V${version}-macOS-universal.zip"
-
-      - name: Upload macOS archive
-        if: matrix.platform == 'macos'
-        uses: actions/upload-artifact@v4
-        with:
-          name: LunaONE-macOS
-          path: dist/*.zip
-          if-no-files-found: error
-
       - name: Set up MSYS2
         if: matrix.platform == 'windows'
         uses: msys2/setup-msys2@v2
@@ -174,5 +141,36 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: LunaONE-Windows-x64
+          path: dist/*.zip
+          if-no-files-found: error
+
+  macos:
+    name: macOS universal
+    runs-on: macos-14
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Configure macOS
+        run: cmake --preset macos-universal
+
+      - name: Build macOS
+        run: cmake --build --preset macos-universal --config Release
+
+      - name: Test macOS
+        run: ctest --preset macos-universal --config Release
+
+      - name: Package macOS
+        run: |
+          mkdir -p dist
+          version="$(sed -n 's/^project(LunaONE VERSION \([^ ]*\).*/\1/p' CMakeLists.txt)"
+          app="$(find build/macos-universal -type d -name LunaONE.app -print -quit)"
+          test -n "$app"
+          ditto -c -k --sequesterRsrc --keepParent "$app" "dist/LunaONE-V${version}-macOS-universal.zip"
+
+      - name: Upload macOS archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: LunaONE-macOS
           path: dist/*.zip
           if-no-files-found: error
