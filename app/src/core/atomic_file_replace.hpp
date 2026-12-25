@@ -17,6 +17,21 @@ inline bool ReplaceWithTemporaryFile(const std::string& temporary_path, const st
     const std::string backup_path = destination_path + ".bak";
     std::remove(backup_path.c_str());
 
+#if defined(_WIN32)
+    // MSVC and MinGW do not agree on whether rename() replaces an existing file.
+    // Keep a backup, remove the destination, install the temporary file, and restore
+    // the backup if installation fails.
+    if (std::rename(destination_path.c_str(), backup_path.c_str()) != 0)
+        std::remove(destination_path.c_str());
+    if (std::rename(temporary_path.c_str(), destination_path.c_str()) == 0)
+    {
+        std::remove(backup_path.c_str());
+        return true;
+    }
+    if (std::rename(backup_path.c_str(), destination_path.c_str()) != 0)
+        std::remove(temporary_path.c_str());
+    return false;
+#else
     if (std::rename(temporary_path.c_str(), destination_path.c_str()) == 0)
         return true;
 
@@ -36,6 +51,7 @@ inline bool ReplaceWithTemporaryFile(const std::string& temporary_path, const st
     std::rename(backup_path.c_str(), destination_path.c_str());
     std::remove(temporary_path.c_str());
     return false;
+#endif
 }
 
 } // namespace lunanx::storage
