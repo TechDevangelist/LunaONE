@@ -44,6 +44,29 @@ On its first start, LunaONE chooses the **Low** quality profile: Baseline, 720p,
 
 On most handhelds they make the picture cleaner and smoother. If the game stutters, turn the deblocking filter off first in **Settings › Advanced settings**: it is the one that costs the most. Settings saved by V1.4 or before switch to the new defaults once. Thanks to **Kronos256**, who found this combination on a ROCKNIX RGB30 (RK3566) and suggested these settings.
 
+## Interface on the GPU (V2.1)
+
+Since V2.1, the library is drawn by the handheld's GPU through SDL's renderer (OpenGL ES), and no longer pixel by pixel by the processor. Pictures, letters and rounded corners become textures once and are then only drawn again. On an RK3566 handheld (Powkiddy RGB30 with ROCKNIX, Mali-G52), a frame of the library used to take 113 to 215 ms; it now takes about 6.6 ms, so the library runs at 60 FPS. The look, the animations and every feature are the same.
+
+- **Settings › Advanced settings › Interface › Interface on the GPU**, on by default, switches between the two. Off, the processor draws as before.
+- LunaONE falls back to the processor by itself when SDL has no hardware renderer, or is older than 2.0.18 (no `SDL_RenderGeometry`). `LUNAONE_UI_CPU=1` forces the processor. `lunaone/data/runtime.log` says which one draws (`ui_renderer gpu` or `cpu`).
+- A few new pictures go to the GPU per frame, so that a screen full of new covers does not stop the interface for a moment. The textures are released before a game starts and made again afterwards.
+
+**Artwork memory.** Pictures are kept in three caches, each bounded, the picture drawn longest ago going first:
+- the decoded pictures, set by **Settings › Advanced settings › Interface › Artwork cache**: **Automatic**, 24, 48, 64, 96 or 128 MB;
+- the pictures resized for the processor's drawing;
+- the textures on the GPU.
+
+**Automatic** picks from the handheld's memory: 24 MB under 1 GB, 48 MB up to 3 GB, then more. With 48 MB, the GPU keeps 32 MB of textures and the processor 24 MB of resized pictures, the sizes Kronos256 measured: a long browse of the whole library then stays flat at about 257 MB. Once drawn on the GPU, a picture no longer needs its decoded copy. It is read again from the SD card only when its textures are gone too.
+
+**Controls.** In the library, a direction held repeats after 250 ms, then every 60 ms.
+
+Thank you to **Kronos256**, who wrote this GPU renderer, the memory limits and the faster key repeat for the RGB30 ([pull request #9](https://github.com/kazar-root/LunaONE/pull/9)). V2.1 takes them over and adds the paths of the on-screen keyboard, the starry sky and the smooth outlines to the GPU path.
+
+## Other handhelds
+
+The same archive runs on other aarch64 handhelds whose Linux has glibc 2.36 or later, SDL2 and libcurl. Kronos256 runs it on ROCKNIX on a Powkiddy RGB30 (RK3566). Handhelds with an RK3566, RK3568 or RK3588 chip, or with a Mali or Adreno GPU, take the GPU path when their SDL has a hardware renderer. LunaONE asks for no particular chip: it reads the display, the renderer and the memory when it starts.
+
 ## When something goes wrong
 
 LunaONE writes two logs in its folder on the SD card:
@@ -54,7 +77,7 @@ The sign-in and the settings are also in `lunaone/data`. Do not share that folde
 
 ## How it works
 
-- **Display.** The library is drawn in software into a picture (`app/knulli/canvas.cpp`), with stb_truetype for the text and stb_image for the covers. SDL shows that picture, so no particular graphics driver is needed.
+- **Display.** The library is drawn on the GPU through SDL's renderer (`RenderGpu` in `app/knulli/canvas.cpp`), or in software into a picture that SDL shows (`Render`), with stb_truetype for the text and stb_image for the covers. Both draw the same list of paints from the shared library scene.
 - **Video.** The H.264 stream is decoded in software by a small static FFmpeg, on three threads. Unless **Deblocking filter** is on, it skips the deblocking filter. SDL shows the YUV picture scaled to the screen.
 - **Environment variables.** When set, they take precedence over the settings.
   - `LUNAONE_DEBLOCK=1` keeps the deblocking filter (`0` skips it).

@@ -27,6 +27,8 @@ lunaone_test(keyboard_relay)
 lunaone_test(keyboard_gamepad)
 lunaone_test(game_keyboard)
 lunaone_test(select_combos)
+lunaone_test(artwork_memory)
+lunaone_test(decoder_pressure)
 
 target_link_libraries(amazon_device_sign_in PRIVATE jansson)
 target_link_libraries(luna_recent_catalog PRIVATE jansson)

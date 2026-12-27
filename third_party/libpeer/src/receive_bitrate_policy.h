@@ -186,10 +186,27 @@ static inline uint32_t receive_bitrate_automatic(uint32_t bitrate, uint32_t ceil
 }
 
 static inline uint32_t receive_bitrate_maximum(uint32_t bitrate, uint32_t ceiling, uint8_t video_loss,
-                                               ReceiveBitrateHistory* history)
+                                               uint32_t rtt_ms, ReceiveBitrateHistory* history)
 {
   if (history->cooldown_reports > 0)
     history->cooldown_reports--;
+  // Queueing delay: an RTT at least 40 ms (or its floor) above its floor,
+  // four reports (2 s) in a row. Holding the ceiling through it lets the
+  // sender's queue, and the picture's latency, grow until the stream
+  // saturates, which a Xiaomi Mi A3 on Wi-Fi showed after 20 to 30 seconds.
+  int delay_pressure = 0;
+  if (rtt_ms > 0) {
+    if (history->rtt_floor_ms == 0 || rtt_ms < history->rtt_floor_ms)
+      history->rtt_floor_ms = rtt_ms;
+    else
+      history->rtt_floor_ms++;
+    const uint32_t margin = history->rtt_floor_ms > 40u ? history->rtt_floor_ms : 40u;
+    delay_pressure = rtt_ms > history->rtt_floor_ms + margin;
+  }
+  if (!delay_pressure)
+    history->delay_reports = 0;
+  else if (history->delay_reports < 4)
+    history->delay_reports++;
   if (video_loss < 12)
     history->video_loss_reports = 0;
   else if (history->video_loss_reports < 2)
@@ -202,7 +219,36 @@ static inline uint32_t receive_bitrate_maximum(uint32_t bitrate, uint32_t ceilin
     history->cooldown_reports = 6;
     return receive_bitrate_clamp(bitrate, ceiling);
   }
-  return history->cooldown_reports > 0 ? receive_bitrate_clamp(bitrate, ceiling) : ceiling;
+  if (history->delay_reports >= 4 && history->cooldown_reports == 0) {
+    // 85 %, never under half of the ceiling, then a gradual climb back.
+    const uint32_t floor = ceiling / 2u;
+    uint32_t reduced = bitrate / 100u * 85u;
+    if (reduced < floor)
+      reduced = floor < bitrate ? floor : bitrate;
+    history->delay_reports = 0;
+    history->clean_reports = 0;
+    history->cooldown_reports = 6;
+    history->probe_delay_reports = 1;
+    return receive_bitrate_clamp(reduced, ceiling);
+  }
+  if (history->cooldown_reports > 0)
+    return receive_bitrate_clamp(bitrate, ceiling);
+  // After a delay back-off: up 6 % a second while the delay stays low,
+  // instead of straight back to the ceiling that filled the queue.
+  if (history->probe_delay_reports > 0) {
+    if (delay_pressure) {
+      history->clean_reports = 0;
+      return receive_bitrate_clamp(bitrate, ceiling);
+    }
+    if (++history->clean_reports >= 2) {
+      history->clean_reports = 0;
+      bitrate += bitrate / 100u * 6u;
+      if (bitrate >= ceiling)
+        history->probe_delay_reports = 0;
+    }
+    return receive_bitrate_clamp(bitrate, ceiling);
+  }
+  return ceiling;
 }
 
 static inline uint32_t receive_bitrate_next(uint32_t bitrate, uint32_t ceiling,
@@ -210,7 +256,7 @@ static inline uint32_t receive_bitrate_next(uint32_t bitrate, uint32_t ceiling,
                                             uint32_t rtt_ms, int mode, ReceiveBitrateHistory* history)
 {
   if (mode == RECEIVE_BITRATE_MAXIMUM)
-    return receive_bitrate_maximum(bitrate, ceiling, video_loss, history);
+    return receive_bitrate_maximum(bitrate, ceiling, video_loss, rtt_ms, history);
   if (mode == RECEIVE_BITRATE_STABLE)
     return receive_bitrate_cautious(bitrate, ceiling, video_loss, audio_loss, video_repair, 1, history);
   return receive_bitrate_automatic(bitrate, ceiling, video_loss, video_repair, rtt_ms, history);

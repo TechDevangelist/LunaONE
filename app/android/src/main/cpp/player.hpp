@@ -45,6 +45,21 @@ std::uint64_t GameKeyboardRevision();
 bool TouchGameKeyboard(int phase, std::uint64_t finger, float x, float y, float width, float height, float max_unit);
 // « ABC » on the on-screen controller: opens or closes it.
 void ToggleGameKeyboard();
+// What DeviceVideo.java read of the device once at start: the H.264 decoder
+// Android picks, whether it is hardware and has a low-latency mode, and the
+// largest pictures it sustains (0: no known limit). Combined with what the
+// last sessions taught (core/decoder_history), it sets the capability the
+// Automatic video engine keeps the stream within.
+struct DeviceVideo
+{
+    std::string decoder;
+    bool hardware = true;
+    bool low_latency_feature = false;
+    int max_height = 0, max_height_at_60 = 0, max_fps = 0;
+    bool modest = false;
+    int memory_mb = 0;
+};
+void SetDeviceVideo(DeviceVideo device);
 void Play(const lunanx::luna::LunaClient& client, lunanx::luna::Game game, ANativeWindow* surface,
           const lunanx::PlaybackPreferences& settings, const std::string& decoder,
           const std::function<bool()>& cancelled,

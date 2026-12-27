@@ -5,6 +5,7 @@ package app.lunacore.android;
 import android.app.Activity;
 import android.app.UiModeManager;
 import android.content.Intent;
+import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.graphics.Color;
@@ -29,6 +30,18 @@ final class TvUi {
             (modes != null && modes.getCurrentModeType() == Configuration.UI_MODE_TYPE_TELEVISION) ||
             (intent != null && (intent.hasCategory(Intent.CATEGORY_LEANBACK_LAUNCHER) ||
                 (intent.getComponent() != null && intent.getComponent().getClassName().endsWith(".TvLauncher"))));
+    }
+
+    // The PlayStation Portal edition (LunaONE-…-Android-PSPortal.apk): its
+    // manifest says so (build-apk.sh, LUNAONE_ANDROID_EDITION=psportal).
+    static boolean portal(Activity activity) {
+        try {
+            ApplicationInfo info = activity.getPackageManager().getApplicationInfo(activity.getPackageName(),
+                PackageManager.GET_META_DATA);
+            return info.metaData != null && "psportal".equals(info.metaData.getString("app.lunacore.edition"));
+        } catch (PackageManager.NameNotFoundException | RuntimeException unknown) {
+            return false;
+        }
     }
 
     static void focusable(View control) {

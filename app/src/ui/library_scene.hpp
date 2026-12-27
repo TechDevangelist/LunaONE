@@ -130,15 +130,21 @@ class SceneHost
     virtual bool DecoderChoice() { return false; }
     virtual bool FilterChoice() { return false; }
     virtual bool DeblockingChoice() { return false; }
-    // The player can draw the interface on the GPU (KNULLI on an RK3566, whose
-    // software rasteriser cannot hold 60 fps).
+    // The player can draw the interface on the GPU (an SDL renderer with
+    // OpenGL ES or another accelerated back end), with the software rasteriser
+    // as its fallback.
     virtual bool GpuUiChoice() { return false; }
-    // The player offers a size for the decoded-artwork cache (KNULLI, whose GPU
-    // interface keeps art as textures, so the decoded copies are a trade-off).
+    // The player bounds its decoded artwork by the « Cache des jaquettes »
+    // setting (ui/artwork_memory.hpp).
     virtual bool ArtworkCacheChoice() { return false; }
+    // The player follows the « Moteur vidéo » setting (Android).
+    virtual bool VideoEngineChoice() { return false; }
     // The interface larger on a small screen (an iPhone, a handheld): the
     // whole layout, as far as the screen's height allows, then the text.
     virtual float InterfaceScale() { return 1; }
+    // The button names shown before a controller is used: a device with
+    // built-in PlayStation controls (the PS Portal edition) starts with ✕ ○ □ △.
+    virtual input::ControllerFamily DefaultControllerFamily() { return input::ControllerFamily::Xbox; }
     // The buttons that leave a game, for the hints: View + Menu held 5 s, as the
     // device names them (a handheld adds its MENU).
     virtual std::string ExitShortcut(input::ControllerFamily family) { return input::ExitChordName(family); }

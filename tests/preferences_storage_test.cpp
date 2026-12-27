@@ -137,7 +137,7 @@ int main()
         std::getline(in, first);
         std::getline(in, second);
         in.close();
-        const auto suffix = std::string(" 1 100 100 100 100 50 100 0 0 0 0");
+        const auto suffix = std::string(" 1 100 100 100 100 50 100 0 0 0 0 1 0 0");
         assert(second.size() > suffix.size() && second.ends_with(suffix));
         std::ofstream out(directory / "playback_preferences.txt");
         out << first << '\n' << second.substr(0, second.size() - suffix.size()) << '\n';
@@ -173,6 +173,83 @@ int main()
            loaded.keyboard_y == 35 && loaded.stick_sensitivity == 100);
     loaded.keyboard_size = 35;
     assert(!SavePlaybackPreferences(loaded) && LoadPlaybackPreferences().keyboard_size == 60);
+    // V2.1: the GPU interface, the artwork cache and the video engine, kept
+    // last; on, automatic and automatic by default.
+    loaded = LoadPlaybackPreferences();
+    assert(loaded.ui_gpu && loaded.artwork_cache_mb == 0 && loaded.video_engine == VideoEngine::Automatic);
+    {
+        auto changed = loaded;
+        changed.ui_gpu = false;
+        changed.artwork_cache_mb = 96;
+        changed.video_engine = VideoEngine::Compatibility;
+        const auto before = PlaybackPreferencesRevision();
+        assert(SavePlaybackPreferences(changed) && PlaybackPreferencesRevision() != before);
+        const auto again = LoadPlaybackPreferences();
+        assert(!again.ui_gpu && again.artwork_cache_mb == 96 && again.video_engine == VideoEngine::Compatibility &&
+               again.keyboard_size == 60);
+        changed.artwork_cache_mb = 50;
+        assert(!SavePlaybackPreferences(changed) && LoadPlaybackPreferences().artwork_cache_mb == 96);
+        // Compatibility keeps the stream light, whatever was chosen.
+        changed.artwork_cache_mb = 96;
+        changed.automatic = false;
+        changed.profile = QualityProfile::None;
+        changed.height = 1080;
+        changed.fps = 60;
+        changed.mbps = 25;
+        changed.priority = PlaybackPriority::Maximum;
+        auto light = ResolvedPlaybackPreferences(changed);
+        assert(light.height == 720 && light.fps == 30 && light.mbps == 10 &&
+               light.priority == PlaybackPriority::Automatic);
+        // Performance ignores the decoder's measured limits; Automatic keeps to them.
+        SetDecoderCapability({720, 60, 0, 0, false});
+        changed.video_engine = VideoEngine::Performance;
+        light = ResolvedPlaybackPreferences(changed);
+        assert(light.height == 1080 && light.fps == 60 && light.priority == PlaybackPriority::Maximum);
+        changed.video_engine = VideoEngine::Automatic;
+        light = ResolvedPlaybackPreferences(changed);
+        assert(light.height == 720 && light.fps == 60 && light.mbps == 25 && light.priority == PlaybackPriority::Maximum);
+        SetDecoderCapability({1080, 30, 15, 0, true});
+        light = ResolvedPlaybackPreferences(changed);
+        assert(light.height == 1080 && light.fps == 30 && light.mbps == 15 && light.priority == PlaybackPriority::Automatic);
+        // 1080p only at 30 FPS: a stream asked at 60 FPS comes down to 720p.
+        SetDecoderCapability({0, 0, 0, 720, false});
+        light = ResolvedPlaybackPreferences(changed);
+        assert(light.height == 720 && light.fps == 60);
+        SetDecoderCapability({});
+        assert(ResolvedPlaybackPreferences(changed).fps == 60);
+        // The rows: the engine and the cache where the player offers them.
+        bool engine_row = false, cache_row = false, gpu_row = false;
+        for (const auto& row : PlaybackChoices(changed, false, false, false, false, true, false, false, false, true,
+                                               true, true, true))
+        {
+            engine_row = engine_row || row.title == "Moteur vidéo" || row.title == "Video engine";
+            cache_row = cache_row || ((row.title == "Cache des jaquettes" || row.title == "Artwork cache") &&
+                                      row.labels.size() == 6 && row.selected == 4);
+            gpu_row = gpu_row || row.title == "Interface sur le GPU" || row.title == "Interface on the GPU";
+        }
+        assert(engine_row && cache_row && gpu_row);
+        for (const auto& row : PlaybackChoices(changed))
+            assert(row.title != "Moteur vidéo" && row.title != "Video engine");
+        assert(SavePlaybackPreferences(loaded));
+    }
+    // A file from V2.0 (nothing after the face buttons as the stick): the
+    // GPU interface on, the cache and the engine automatic.
+    {
+        std::ifstream in(directory / "playback_preferences.txt");
+        std::string first, second;
+        std::getline(in, first);
+        std::getline(in, second);
+        in.close();
+        const auto suffix = std::string(" 1 0 0");
+        assert(second.ends_with(" 60 40 0 35 0 0 0 0" + suffix));
+        std::ofstream out(directory / "playback_preferences.txt");
+        out << first << '\n' << second.substr(0, second.size() - suffix.size()) << '\n';
+    }
+    {
+        const auto older = LoadPlaybackPreferences();
+        assert(older.keyboard_size == 60 && older.ui_gpu && older.artwork_cache_mb == 0 &&
+               older.video_engine == VideoEngine::Automatic);
+    }
     // A file from V1.8 (nothing after the Select combinations): the face
     // buttons as the stick off, the rest kept.
     {

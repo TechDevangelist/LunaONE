@@ -11,6 +11,8 @@
 #include "core/i18n.hpp"
 #include "core/playback_preferences.hpp"
 #include "input/controller_labels.hpp"
+#include "ui/artwork_memory.hpp"
+#include "ui/byte_lru.hpp"
 #include "ui/image_cache.hpp"
 #include "ui/library_scene.hpp"
 #include "ui/space_stars.hpp"
@@ -100,7 +102,10 @@ int BatteryPercent()
 class Desktop final : public lunanx::ui::SceneHost
 {
   public:
-    Desktop() : scene_(*this) {}
+    Desktop() : scene_(*this)
+    {
+        images_cache_.on_evict = [this](const std::string& address, Pic&) { requested_.erase(address); };
+    }
 
     ~Desktop() override
     {
@@ -216,13 +221,17 @@ class Desktop final : public lunanx::ui::SceneHost
 
     bool ImageReady(const std::string& address) override
     {
-        if (images_cache_.contains(address)) return images_cache_[address] != nullptr;
         if (address == "lunaone:logo")
         {
-            GdkPixbuf* logo = gdk_pixbuf_new_from_file(LogoPath().c_str(), nullptr);
-            images_cache_[address] = logo ? Pic(logo, g_object_unref) : nullptr;
-            return logo != nullptr;
+            if (!logo_tried_)
+            {
+                logo_tried_ = true;
+                if (GdkPixbuf* logo = gdk_pixbuf_new_from_file(LogoPath().c_str(), nullptr))
+                    logo_ = Pic(logo, g_object_unref);
+            }
+            return logo_ != nullptr;
         }
+        if (images_cache_.Find(address)) return true;
         if (requested_.insert(address).second)
         {
             {
@@ -258,6 +267,8 @@ class Desktop final : public lunanx::ui::SceneHost
     bool TouchControls() override { return lunaone::linux_desktop::HasTouchScreen(); }
     // FFmpeg decodes in software: it can skip the deblocking filter.
     bool DeblockingChoice() override { return true; }
+    // The decoded artwork is kept under the « Cache des jaquettes » budget.
+    bool ArtworkCacheChoice() override { return true; }
 
     void SetFullscreen(bool fullscreen) override
     {
@@ -415,6 +426,13 @@ class Desktop final : public lunanx::ui::SceneHost
 
     void Paint(cairo_t* cr, int width, int height)
     {
+        // The artwork budget, read again only when the settings were saved.
+        if (const auto revision = lunanx::PlaybackPreferencesRevision(); revision != preferences_revision_)
+        {
+            preferences_revision_ = revision;
+            images_cache_.SetBudget(
+                lunanx::ui::CurrentArtworkBudget(lunanx::LoadPlaybackPreferences().artwork_cache_mb).originals);
+        }
         const auto paints = scene_.Draw(static_cast<float>(width), static_cast<float>(height));
         for (const auto& paint : paints)
         {
@@ -459,9 +477,9 @@ class Desktop final : public lunanx::ui::SceneHost
             }
             case Paint::Kind::Image:
             {
-                const auto found = images_cache_.find(paint.text);
-                if (found == images_cache_.end() || !found->second) break;
-                GdkPixbuf* image = found->second.get();
+                const Pic* found = paint.text == "lunaone:logo" ? &logo_ : images_cache_.Find(paint.text);
+                if (!found || !*found) break;
+                GdkPixbuf* image = found->get();
                 const double iw = gdk_pixbuf_get_width(image), ih = gdk_pixbuf_get_height(image);
                 const double scale = paint.fit ? std::min(box.w / iw, box.h / ih) : std::max(box.w / iw, box.h / ih);
                 cairo_save(cr);
@@ -716,7 +734,11 @@ class Desktop final : public lunanx::ui::SceneHost
             }
             catch (const std::exception&) {}
             Post([this, address, picture] {
-                images_cache_[address] = picture;
+                // A picture that could not be had stays requested: not retried.
+                if (picture)
+                    images_cache_.Put(address, picture,
+                                      static_cast<std::size_t>(gdk_pixbuf_get_rowstride(picture.get())) *
+                                          gdk_pixbuf_get_height(picture.get()));
                 Redraw();
             });
         }
@@ -730,7 +752,12 @@ class Desktop final : public lunanx::ui::SceneHost
     SDL_GameController* controller_ = nullptr;
     lunanx::input::ControllerFamily family_ = lunanx::input::ControllerFamily::Xbox;
     std::chrono::steady_clock::time_point next_clock_ {};
-    std::map<std::string, Pic> images_cache_;
+    // The decoded artwork, least recently drawn out first; an evicted picture
+    // is fetched again (from the disk cache) when it is next shown.
+    lunanx::ui::ByteLru<Pic> images_cache_ {48u << 20};
+    unsigned preferences_revision_ = ~0u;
+    Pic logo_;
+    bool logo_tried_ = false;
     // The starfield for the current size.
     std::vector<lunanx::ui::Star> stars_;
     int stars_width_ = 0, stars_height_ = 0;

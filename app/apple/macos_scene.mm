@@ -14,6 +14,7 @@
 #include "core/i18n.hpp"
 #include "core/playback_preferences.hpp"
 #include "luna/cookie_jar.hpp"
+#include "ui/artwork_memory.hpp"
 #include "ui/image_cache.hpp"
 #include "ui/library_scene.hpp"
 #include "ui/space_stars.hpp"
@@ -184,6 +185,8 @@ class Host final : public lunanx::ui::SceneHost
     bool DecoderChoice() override { return true; }
     bool FilterChoice() override { return true; }
     bool DeblockingChoice() override { return true; }
+    // The artwork caches follow the « Cache des jaquettes » setting.
+    bool ArtworkCacheChoice() override { return true; }
 
   private:
     __weak LunaScene* controller_;
@@ -529,6 +532,7 @@ class Host final : public lunanx::ui::SceneHost
     BOOL _snapshots;
     std::string _menuLanguage;
     std::chrono::steady_clock::time_point _nextClock;
+    unsigned _preferencesRevision;
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification*)notification
@@ -539,6 +543,7 @@ class Host final : public lunanx::ui::SceneHost
     _images.totalCostLimit = 128 << 20;
     _sized = [NSCache new];
     _sized.totalCostLimit = 96 << 20;
+    _preferencesRevision = ~0u;
     _pending = [NSMutableSet set];
     _failed = [NSMutableSet set];
     _artworkQueue = [NSOperationQueue new];
@@ -746,6 +751,14 @@ class Host final : public lunanx::ui::SceneHost
 
 - (BOOL)imageReady:(const std::string&)address
 {
+    // The « Cache des jaquettes » setting, applied again when it was saved.
+    if (const auto revision = lunanx::PlaybackPreferencesRevision(); revision != _preferencesRevision)
+    {
+        _preferencesRevision = revision;
+        const auto budget = lunanx::ui::CurrentArtworkBudget(lunanx::LoadPlaybackPreferences().artwork_cache_mb);
+        _images.totalCostLimit = budget.originals;
+        _sized.totalCostLimit = budget.originals * 3 / 4;
+    }
     NSString* key = Text(address);
     if ([_images objectForKey:key]) return YES;
     if (address == "lunaone:logo")

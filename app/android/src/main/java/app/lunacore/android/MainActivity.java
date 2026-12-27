@@ -103,6 +103,10 @@ public final class MainActivity extends Activity {
     private static native String nativeUpdateVersion();
     private static native String nativeDownloadUpdate(String path);
     private static native void nativeSetDisplay(int height, int refresh);
+    private static native void nativeSetDeviceVideo(String decoder, boolean hardware, boolean lowLatency, int maxHeight,
+                                                    int maxHeightAt60, int maxFps, boolean modest, int memoryMb);
+    // The decoder and the memory are read once a launch.
+    private static boolean deviceProbed;
     private static native boolean nativeVirtualKeyboard();
     // The library's search with the purple keyboard of the games.
     private static native void nativeSearchKeyboard(boolean open, String text);
@@ -272,6 +276,9 @@ public final class MainActivity extends Activity {
     private final ControllerState[] gamepads = new ControllerState[4];
     private int controllerVendor;
     private boolean tv;
+    // The PS Portal edition: a landscape handheld with PlayStation controls
+    // built in, so no on-screen controller and ✕ ○ □ △ from the start.
+    private boolean portal;
     private TextView status, hud;
     // The library screen shared with the iPhone, the Mac, Windows, Linux and KNULLI.
     private SceneView scene;
@@ -280,13 +287,16 @@ public final class MainActivity extends Activity {
         super.onCreate(state);
         current = this;
         tv = TvUi.enabled(this);
-        if (tv) setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
+        portal = TvUi.portal(this);
+        if (portal) controllerVendor = SONY;
+        if (tv || portal) setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
         hideSystemBars();
         try {
             nativeConfigure(new File(getFilesDir(), "engine").getAbsolutePath());
             TvUi.textScale = nativeTextSize() / 100f;
             TouchGamepadView.nativeSetTouchScreen(touchScreen());
             reportDisplay();
+            probeDevice();
         } catch (RuntimeException error) {
             // The library screen says what fails when it signs in.
         }
@@ -305,8 +315,8 @@ public final class MainActivity extends Activity {
         });
         showScene();
         // A phone's text 20 % larger, as on the iPhone; a tablet or a TV is large enough.
-        boolean phone = !tv && getResources().getConfiguration().smallestScreenWidthDp < 600;
-        SceneView.nativeCreate(touchScreen(), tv, phone ? 1.2f : 1f, Build.VERSION.SDK_INT >= 29);
+        boolean phone = !tv && !portal && getResources().getConfiguration().smallestScreenWidthDp < 600;
+        SceneView.nativeCreate(touchScreen(), tv, portal, phone ? 1.2f : 1f, Build.VERSION.SDK_INT >= 29);
     }
 
     private void showScene() {
@@ -412,6 +422,30 @@ public final class MainActivity extends Activity {
         view.setTextSize(size * TvUi.textScale);
         view.setTextColor(color);
         return view;
+    }
+
+    // On the engine's thread, before any game: what the decoder and the memory
+    // sustain, for the Automatic video engine.
+    private void probeDevice() {
+        if (deviceProbed) return;
+        deviceProbed = true;
+        Context context = getApplicationContext();
+        ENGINE.execute(() -> {
+            try {
+                DeviceVideo device = DeviceVideo.probe(context);
+                nativeSetDeviceVideo(device.decoder, device.hardware, device.lowLatency, device.maxHeight,
+                                     device.maxHeightAt60, device.maxFps, device.modest, device.memoryMb);
+                nativeLog("device_video", device.summary());
+            } catch (RuntimeException unavailable) {
+                // The engine keeps its defaults.
+            }
+        });
+    }
+
+    // Android asks for memory: the library's pictures not on screen go first.
+    @Override public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (scene != null && level >= TRIM_MEMORY_RUNNING_LOW) scene.trimImages(level >= TRIM_MEMORY_COMPLETE);
     }
 
     private void reportDisplay() {
@@ -679,7 +713,11 @@ public final class MainActivity extends Activity {
             if (scene != null) scene.post(() -> SceneView.nativeEnded(""));
             return;
         }
-        if (scene != null) scene.stopTicking();
+        if (scene != null) {
+            scene.stopTicking();
+            // The game gets the memory the library's pictures held.
+            scene.trimImages(false);
+        }
         screen = Screen.PLAYER;
         surfaceStarted = false;
         Job job = new Job(Screen.PLAYER);
@@ -847,7 +885,7 @@ public final class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 30) getWindow().setPreferMinimalPostProcessing(false);
         holdWifi(false);
         hideSystemBars();
-        if (!tv) setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+        if (!tv && !portal) setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
         hud = null;
         status = null;
         showScene();
@@ -918,7 +956,7 @@ public final class MainActivity extends Activity {
         InputDevice device = event.getDevice();
         if (isGamepad(event) && (KeyEvent.isGamepadButton(code) || isController(device))) {
             boolean down = event.getAction() == KeyEvent.ACTION_DOWN;
-            int vendor = device == null ? 0 : device.getVendorId();
+            int vendor = vendorOf(device);
             if (vendor != 0) controllerVendor = vendor;
             if (event.getAction() != KeyEvent.ACTION_DOWN && event.getAction() != KeyEvent.ACTION_UP) return true;
             if (code == KeyEvent.KEYCODE_BUTTON_L2 || code == KeyEvent.KEYCODE_BUTTON_R2) {
@@ -1259,7 +1297,7 @@ public final class MainActivity extends Activity {
             // A remote declaring a joystick moves nothing.
             InputDevice device = event.getDevice();
             if (!isController(device)) return true;
-            controllerVendor = device.getVendorId();
+            controllerVendor = vendorOf(device);
             float hatX = event.getAxisValue(MotionEvent.AXIS_HAT_X), hatY = event.getAxisValue(MotionEvent.AXIS_HAT_Y);
             int hat = (hatY < -0.5f ? 1 : 0) | (hatY > 0.5f ? 2 : 0) | (hatX < -0.5f ? 4 : 0) | (hatX > 0.5f ? 8 : 0);
             scene.padMotion(hat, trigger(event, MotionEvent.AXIS_LTRIGGER, MotionEvent.AXIS_BRAKE),
@@ -1307,7 +1345,7 @@ public final class MainActivity extends Activity {
             if (gamepads[slot] != null) continue;
             ControllerState pad = new ControllerState(device.getId(), slot);
             gamepads[slot] = pad;
-            if (slot == 0) controllerVendor = device.getVendorId();
+            if (slot == 0) controllerVendor = vendorOf(device);
             if (touchPad != null) touchPad.setControlsVisible(false);
             nativeLog("controller_selected", "name=" + device.getName() + " id=" + pad.id + " slot=" + slot);
             pad.send();
@@ -1345,7 +1383,16 @@ public final class MainActivity extends Activity {
         };
 
     private boolean touchScreen() {
-        return !tv && getPackageManager().hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN);
+        return !tv && !portal && getPackageManager().hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN);
+    }
+
+    private static final int SONY = 0x054c;
+
+    // A controller's USB vendor, for its button names. The Portal's built-in
+    // controls may not give one: they are PlayStation ones.
+    private int vendorOf(InputDevice device) {
+        int vendor = device == null ? 0 : device.getVendorId();
+        return vendor == 0 && portal ? SONY : vendor;
     }
 
     static boolean controllerConnected() {

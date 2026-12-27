@@ -1241,6 +1241,14 @@ void peer_connection_set_receive_bitrate(PeerConnection* pc, uint32_t bps,
   pc->remb_mode = mode;
 }
 
+void peer_connection_set_receive_ceiling(PeerConnection* pc, uint32_t max_bps) {
+  if (!pc || max_bps == 0 || pc->remb_max_bps == 0)
+    return;
+  pc->remb_max_bps = max_bps;
+  if (pc->remb_current_bps > max_bps)
+    pc->remb_current_bps = max_bps;
+}
+
 int peer_connection_request_video_keyframe(PeerConnection* pc) {
   if (!pc)
     return -1;

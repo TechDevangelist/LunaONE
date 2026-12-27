@@ -2,6 +2,7 @@
 
 #include "player.hpp"
 #include "core/runtime_journal.hpp"
+#include "core/decoder_history.hpp"
 #include "core/playback_preferences.hpp"
 #include "core/i18n.hpp"
 #include "stream/performance_overlay.hpp"
@@ -17,6 +18,8 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
+#include <initializer_list>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -78,61 +81,72 @@ struct ActiveSession
     ActiveSession& operator=(const ActiveSession&) = delete;
 };
 
+// The device as DeviceVideo.java read it, under device_mutex.
+std::mutex device_mutex;
+DeviceVideo device_video;
+
+// The capability the Automatic engine keeps to: the device's measured limits
+// and what the last sessions taught.
+void ApplyDecoderCapability()
+{
+    DeviceVideo device;
+    {
+        std::lock_guard lock(device_mutex);
+        device = device_video;
+    }
+    const lunanx::DecoderCapability measured {device.max_height, device.max_fps, 0, device.max_height_at_60,
+                                              device.modest};
+    const auto history = lunanx::LoadDecoderHistory();
+    lunanx::SetDecoderCapability(
+        lunanx::CombineDecoderCapability(measured, lunanx::DecoderHistoryCapability(history.level)));
+}
+
+// How the decoder is set up, from the video engine and the device.
+struct VideoSetup
+{
+    // A decoder by name, or empty for Android's default.
+    std::string decoder;
+    // The name of the decoder Android picks by default, to know its maker.
+    std::string default_name;
+    // The low-latency keys: Android 11's, and its maker's own.
+    bool low_latency = true;
+    // Performance: every maker's keys, whatever the decoder, and the decoder
+    // clocked for real time (operating rate).
+    bool every_vendor = false;
+    bool operating_rate = false;
+    int fps = 60;
+};
+
+// The makers' own low-latency keys, by the decoder's name.
+std::vector<const char*> VendorLowLatencyKeys(std::string name, bool every_vendor)
+{
+    std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    const auto from = [&name](std::initializer_list<const char*> prefixes) {
+        return std::any_of(prefixes.begin(), prefixes.end(), [&name](const char* prefix) { return name.starts_with(prefix); });
+    };
+    std::vector<const char*> keys;
+    if (every_vendor || from({"c2.qti.", "omx.qcom.", "c2.qcom."}))
+    {
+        keys.push_back("vendor.qti-ext-dec-low-latency.enable");
+        keys.push_back("vendor.qti-ext-dec-picture-order.enable");
+    }
+    if (every_vendor || from({"c2.amlogic.", "omx.amlogic."})) keys.push_back("vendor.low-latency.enable");
+    if (every_vendor || from({"c2.exynos.", "omx.exynos.", "c2.sec."})) keys.push_back("vendor.rtc-ext-dec-low-latency.enable");
+    if (every_vendor || from({"c2.mtk.", "omx.mtk."})) keys.push_back("vdec-lowlatency");
+    if (every_vendor || from({"c2.hisi.", "omx.hisi."}))
+        keys.push_back("vendor.hisi-ext-low-latency-video-dec.video-scene-for-low-latency-req");
+    return keys;
+}
+
 class Video
 {
   public:
-    Video(ANativeWindow* surface, const lunanx::PlaybackPreferences& settings, const std::string& decoder)
-        : queue_limit_(lunanx::video::MaximumBurstAccessUnits(settings.fps))
+    Video(ANativeWindow* surface, const lunanx::PlaybackPreferences& settings, VideoSetup setup)
+        : surface_(surface), setup_(std::move(setup)), profile_(lunanx::PlaybackDisplay(settings)),
+          queue_limit_(lunanx::video::MaximumBurstAccessUnits(settings.fps))
     {
-        codec_.reset(decoder.empty() ? AMediaCodec_createDecoderByType("video/avc")
-                                     : AMediaCodec_createCodecByName(decoder.c_str()));
-        if (!codec_)
-            throw std::runtime_error("Aucun décodeur H.264 Android disponible.");
-        const auto profile = lunanx::PlaybackDisplay(settings);
-        using Format = std::unique_ptr<AMediaFormat, decltype(&AMediaFormat_delete)>;
-        const auto make_format = [&profile](bool low_latency) {
-            Format format(AMediaFormat_new(), &AMediaFormat_delete);
-            if (!format)
-                throw std::runtime_error("Impossible de préparer le format vidéo Android.");
-            AMediaFormat_setString(format.get(), AMEDIAFORMAT_KEY_MIME, "video/avc");
-            AMediaFormat_setInt32(format.get(), AMEDIAFORMAT_KEY_WIDTH, profile.width);
-            AMediaFormat_setInt32(format.get(), AMEDIAFORMAT_KEY_HEIGHT, profile.height);
-            AMediaFormat_setInt32(format.get(), AMEDIAFORMAT_KEY_FRAME_RATE, profile.fps);
-            if (!low_latency)
-                return format;
-            // Without these, many TV SoCs hold several pictures before the first
-            // output, which adds latency and lets the decode queue overflow.
-            for (const char* key : {"low-latency",                                  // Android 11 KEY_LOW_LATENCY
-                                    "vendor.qti-ext-dec-low-latency.enable",          // Qualcomm
-                                    "vendor.qti-ext-dec-picture-order.enable",
-                                    "vendor.low-latency.enable",                      // Amlogic
-                                    "vendor.rtc-ext-dec-low-latency.enable",          // Exynos
-                                    "vdec-lowlatency",                                // MediaTek
-                                    "vendor.hisi-ext-low-latency-video-dec.video-scene-for-low-latency-req"})
-                AMediaFormat_setInt32(format.get(), key, 1);
-            AMediaFormat_setInt32(format.get(),
-                "vendor.hisi-ext-low-latency-video-dec.video-scene-for-low-latency-rdy", -1);
-            AMediaFormat_setInt32(format.get(), "priority", 0);  // Real time.
-            return format;
-        };
-        // Codecs ignore unknown keys. One that rejects them is configured again
-        // without. Settings › Advanced settings › Low latency mode (on by
-        // default) turned off leaves them out from the start.
-        bool configured = AMediaCodec_configure(codec_.get(), make_format(settings.low_delay).get(), surface, nullptr,
-                                                0) == AMEDIA_OK;
-        low_latency_ = configured && settings.low_delay;
-        if (!configured)
-        {
-            // A failed configure leaves the codec unusable. Start from a fresh instance.
-            codec_.reset(decoder.empty() ? AMediaCodec_createDecoderByType("video/avc")
-                                         : AMediaCodec_createCodecByName(decoder.c_str()));
-            configured = codec_ &&
-                AMediaCodec_configure(codec_.get(), make_format(false).get(), surface, nullptr, 0) == AMEDIA_OK;
-        }
-        if (!configured || AMediaCodec_start(codec_.get()) != AMEDIA_OK)
+        if (!Open(0) && !Open(1) && !Open(2))
             throw std::runtime_error("Impossible de démarrer MediaCodec pour le flux H.264.");
-        lunanx::LogRuntimeEvent("android", "video_decoder", "name=" + (decoder.empty() ? "default" : decoder) +
-            " low_latency=" + (low_latency_ ? "yes" : "no"));
         worker_ = std::thread([this] { Decode(); });
     }
 
@@ -145,7 +159,7 @@ class Video
         wake_.notify_one();
         if (worker_.joinable())
             worker_.join();
-        AMediaCodec_stop(codec_.get());
+        if (codec_) AMediaCodec_stop(codec_.get());
     }
 
     bool Submit(std::span<const std::uint8_t> bytes, std::uint32_t timestamp)
@@ -157,6 +171,9 @@ class Video
             (!queue_.empty() && now - queue_.front().arrival >
                 std::chrono::milliseconds(lunanx::video::MaximumBurstQueueDelayMs)))
         {
+            // The decoder fell behind: the pictures waiting go, and the stream
+            // starts again from a keyframe. Rejecting the picture tells the
+            // session, which lowers the bitrate while it happens.
             queue_.clear();
             queued_bytes_ = 0;
             needs_idr_ = true;
@@ -178,10 +195,12 @@ class Video
     }
 
     std::uint64_t Frames() const { return frames_; }
-    int Error() const { return error_; }
+    // The decoder failed for good: every level was tried.
+    int Error() const { return failed_; }
     std::uint32_t QueueResets() const { return queue_resets_; }
     std::uint32_t LateFrames() const { return late_frames_; }
     std::uint32_t PeakQueue() const { return peak_queue_; }
+    std::uint32_t Restarts() const { return restarts_; }
     int Height() const { return decoded_height_; }
 
   private:
@@ -199,6 +218,107 @@ class Video
         std::size_t index;
         std::chrono::microseconds pts;
     };
+
+    // Level 0: as set up. 1: the same decoder in its standard mode (no
+    // low-latency keys), for one that stalls or fails with them. 2: Android's
+    // software decoder, for a hardware decoder that keeps failing.
+    bool Open(int level)
+    {
+        using Format = std::unique_ptr<AMediaFormat, decltype(&AMediaFormat_delete)>;
+        const bool low_latency = level == 0 && setup_.low_latency;
+        std::vector<std::string> names;
+        if (level < 2) names.push_back(setup_.decoder);
+        else names = {"c2.android.avc.decoder", "OMX.google.h264.decoder"};
+        for (const auto& name : names)
+        {
+            codec_.reset(name.empty() ? AMediaCodec_createDecoderByType("video/avc")
+                                      : AMediaCodec_createCodecByName(name.c_str()));
+            if (!codec_) continue;
+            Format format(AMediaFormat_new(), &AMediaFormat_delete);
+            if (!format) return false;
+            AMediaFormat_setString(format.get(), AMEDIAFORMAT_KEY_MIME, "video/avc");
+            AMediaFormat_setInt32(format.get(), AMEDIAFORMAT_KEY_WIDTH, profile_.width);
+            AMediaFormat_setInt32(format.get(), AMEDIAFORMAT_KEY_HEIGHT, profile_.height);
+            AMediaFormat_setInt32(format.get(), AMEDIAFORMAT_KEY_FRAME_RATE, profile_.fps);
+            if (low_latency)
+            {
+                // Without these, many SoCs hold several pictures before the
+                // first output, which adds latency and lets the decode queue
+                // overflow. Android 11's key for every decoder; the makers'
+                // own for theirs (every maker's in Performance).
+                AMediaFormat_setInt32(format.get(), "low-latency", 1);
+                for (const char* key : VendorLowLatencyKeys(name.empty() ? setup_.default_name : name,
+                                                            setup_.every_vendor))
+                    AMediaFormat_setInt32(format.get(), key, 1);
+                if (setup_.every_vendor)
+                    AMediaFormat_setInt32(format.get(),
+                        "vendor.hisi-ext-low-latency-video-dec.video-scene-for-low-latency-rdy", -1);
+                AMediaFormat_setInt32(format.get(), "priority", 0);  // Real time.
+                if (setup_.operating_rate)
+                    AMediaFormat_setInt32(format.get(), "operating-rate", 32767);
+            }
+            // A decoder that rejects the keys is configured again without.
+            bool configured = AMediaCodec_configure(codec_.get(), format.get(), surface_, nullptr, 0) == AMEDIA_OK;
+            if (!configured && low_latency)
+            {
+                codec_.reset(name.empty() ? AMediaCodec_createDecoderByType("video/avc")
+                                          : AMediaCodec_createCodecByName(name.c_str()));
+                if (!codec_) continue;
+                Format plain(AMediaFormat_new(), &AMediaFormat_delete);
+                if (!plain) return false;
+                AMediaFormat_setString(plain.get(), AMEDIAFORMAT_KEY_MIME, "video/avc");
+                AMediaFormat_setInt32(plain.get(), AMEDIAFORMAT_KEY_WIDTH, profile_.width);
+                AMediaFormat_setInt32(plain.get(), AMEDIAFORMAT_KEY_HEIGHT, profile_.height);
+                AMediaFormat_setInt32(plain.get(), AMEDIAFORMAT_KEY_FRAME_RATE, profile_.fps);
+                configured = AMediaCodec_configure(codec_.get(), plain.get(), surface_, nullptr, 0) == AMEDIA_OK;
+                low_latency_ = false;
+            }
+            else
+            {
+                low_latency_ = configured && low_latency;
+            }
+            if (configured && AMediaCodec_start(codec_.get()) == AMEDIA_OK)
+            {
+                level_ = level;
+                lunanx::LogRuntimeEvent("android", "video_decoder", "name=" + (name.empty() ? "default" : name) +
+                    " level=" + std::to_string(level) + " low_latency=" + (low_latency_ ? "yes" : "no"));
+                return true;
+            }
+            codec_.reset();
+        }
+        return false;
+    }
+
+    // The decoder stalled or failed: the next level, from a keyframe, instead
+    // of ending the game. False once every level was tried.
+    bool Restart(const std::string& reason)
+    {
+        lunanx::LogRuntimeEvent("android", "video_decoder_restart", "reason=" + reason +
+            " level=" + std::to_string(level_) + " frames=" + std::to_string(frames_.load()));
+        if (codec_)
+        {
+            AMediaCodec_stop(codec_.get());
+            codec_.reset();
+        }
+        ++restarts_;
+        bool opened = false;
+        for (int level = std::min(level_ + 1, 2); level <= 2 && !opened && restarts_ <= 4; ++level)
+            opened = Open(level);
+        {
+            std::lock_guard lock(mutex_);
+            queue_.clear();
+            queued_bytes_ = 0;
+            needs_idr_ = true;
+            discontinuity_ = false;
+            ++generation_;
+        }
+        error_ = 0;
+        in_flight_ = 0;
+        first_ = true;
+        last_output_ = Clock::now();
+        stalled_inputs_since_ = {};
+        return opened;
+    }
 
     void UpdateFormat()
     {
@@ -241,6 +361,8 @@ class Video
                 error_ = static_cast<int>(index);
                 break;
             }
+            last_output_ = Clock::now();
+            in_flight_ = 0;
             if (!(info.flags & AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG))
                 return Picture{static_cast<std::size_t>(index), std::chrono::microseconds(info.presentationTimeUs)};
             if (const auto status = AMediaCodec_releaseOutputBuffer(codec_.get(), index, false); status != AMEDIA_OK)
@@ -259,7 +381,7 @@ class Video
     void Present()
     {
         std::optional<Picture> newest;
-        for (int i = 0; i < 8 && !Error(); ++i)
+        for (int i = 0; i < 8 && !error_; ++i)
         {
             auto picture = ReadPicture();
             if (!picture)
@@ -276,7 +398,7 @@ class Video
             }
             newest = picture;
         }
-        if (!newest || Error())
+        if (!newest || error_)
             return;
         const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(
             Clock::now().time_since_epoch()).count();
@@ -289,10 +411,21 @@ class Video
         ++frames_;
     }
 
+    // A decoder that takes pictures without giving any back for 2.5 s (or
+    // 4 s before its first one), or that refuses input as long, is stuck.
+    bool Stalled(Clock::time_point now) const
+    {
+        const auto quiet = now - last_output_;
+        const int expected = std::max(10, setup_.fps * 2);
+        if (in_flight_ >= expected && quiet >= (frames_ > 0 ? 2500ms : 4000ms)) return true;
+        return stalled_inputs_since_ != Clock::time_point {} && now - stalled_inputs_since_ >= 2500ms &&
+               quiet >= 2500ms;
+    }
+
     void Decode() noexcept
     {
         std::uint32_t start_time = 0;
-        bool first = true;
+        last_output_ = Clock::now();
         for (;;)
         {
             Packet packet{};
@@ -308,25 +441,38 @@ class Video
                     queued_bytes_ -= packet.bytes.size();
                 }
             }
+            const auto now = Clock::now();
+            if (error_ || Stalled(now))
+            {
+                const int error = error_;
+                if (!Restart(error ? "error " + std::to_string(error) : std::string("stall")))
+                {
+                    failed_ = error ? error : static_cast<int>(AMEDIA_ERROR_UNKNOWN);
+                    return;
+                }
+                continue;
+            }
             if (packet.discontinuity)
             {
                 const auto status = AMediaCodec_flush(codec_.get());
                 if (status != AMEDIA_OK)
                 {
                     error_ = status;
-                    return;
+                    continue;
                 }
                 packet.discontinuity = false;
-                first = true;
+                first_ = true;
+                in_flight_ = 0;
+                last_output_ = now;
             }
             // Free available output buffers before waiting for another input slot.
             Present();
-            if (Error()) return;
-            if (packet.bytes.empty()) continue;
+            if (error_ || packet.bytes.empty()) continue;
 
             const auto index = AMediaCodec_dequeueInputBuffer(codec_.get(), 1500);
             if (index == AMEDIACODEC_INFO_TRY_AGAIN_LATER)
             {
+                if (stalled_inputs_since_ == Clock::time_point {}) stalled_inputs_since_ = now;
                 std::lock_guard lock(mutex_);
                 if (!needs_idr_ && packet.generation == generation_)
                 {
@@ -335,22 +481,23 @@ class Video
                 }
                 continue;
             }
+            stalled_inputs_since_ = {};
             if (index < 0)
             {
                 error_ = static_cast<int>(index);
-                return;
+                continue;
             }
             std::size_t capacity = 0;
             auto* buffer = AMediaCodec_getInputBuffer(codec_.get(), index, &capacity);
             if (!buffer || capacity < packet.bytes.size())
             {
                 error_ = AMEDIA_ERROR_MALFORMED;
-                return;
+                continue;
             }
-            if (first)
+            if (first_)
             {
                 start_time = packet.timestamp;
-                first = false;
+                first_ = false;
             }
             std::memcpy(buffer, packet.bytes.data(), packet.bytes.size());
             const auto pts = static_cast<std::uint32_t>(packet.timestamp - start_time) * 1'000'000ULL / 90'000;
@@ -358,11 +505,15 @@ class Video
             if (status != AMEDIA_OK)
             {
                 error_ = status;
-                return;
+                continue;
             }
+            ++in_flight_;
         }
     }
 
+    ANativeWindow* surface_;
+    const VideoSetup setup_;
+    const lunanx::input::DisplayRequest profile_;
     std::unique_ptr<AMediaCodec, decltype(&AMediaCodec_delete)> codec_{nullptr, &AMediaCodec_delete};
     std::mutex mutex_;
     std::condition_variable wake_;
@@ -370,11 +521,15 @@ class Video
     const std::size_t queue_limit_;
     std::size_t queued_bytes_ = 0;
     std::atomic<std::uint64_t> frames_ = 0;
-    std::atomic<int> error_ = 0, decoded_height_ = 0;
-    std::atomic<std::uint32_t> queue_resets_{0}, late_frames_{0}, peak_queue_{0};
+    std::atomic<int> error_ = 0, failed_ = 0, decoded_height_ = 0;
+    std::atomic<std::uint32_t> queue_resets_{0}, late_frames_{0}, peak_queue_{0}, restarts_{0};
     std::uint32_t generation_ = 0;
     bool needs_idr_ = true, discontinuity_ = false, stopping_ = false;
-    bool low_latency_ = false;
+    // Decode thread only.
+    bool low_latency_ = false, first_ = true;
+    int level_ = 0;
+    int in_flight_ = 0;
+    Clock::time_point last_output_ {}, stalled_inputs_since_ {};
     std::thread worker_;
 };
 
@@ -447,6 +602,15 @@ class Audio
     lunanx::audio::OpusRecovery recovery_;
     bool started_ = false;
 };
+}
+
+void SetDeviceVideo(DeviceVideo device)
+{
+    {
+        std::lock_guard lock(device_mutex);
+        device_video = std::move(device);
+    }
+    ApplyDecoderCapability();
 }
 
 void QueueKey(std::string key, int location, bool down)
@@ -575,8 +739,58 @@ void Play(const lunanx::luna::LunaClient& client, lunanx::luna::Game game, ANati
 {
     if (cancelled())
         return;
-    Video video(surface, settings, decoder);
+    // The video engine: Performance asks every low-latency mode; Automatic
+    // the device's own, unless the last sessions showed its decoder fails
+    // with them; Compatibility the decoder's standard mode.
+    DeviceVideo device;
+    {
+        std::lock_guard lock(device_mutex);
+        device = device_video;
+    }
+    auto history = lunanx::LoadDecoderHistory();
+    VideoSetup setup;
+    setup.decoder = decoder;
+    setup.default_name = device.decoder;
+    setup.fps = settings.fps;
+    const bool standard_mode = settings.video_engine == lunanx::VideoEngine::Compatibility ||
+        (settings.video_engine == lunanx::VideoEngine::Automatic && history.level >= lunanx::kDecoderHistoryLevels);
+    setup.low_latency = settings.low_delay && !standard_mode;
+    setup.every_vendor = settings.video_engine == lunanx::VideoEngine::Performance;
+    setup.operating_rate = settings.video_engine == lunanx::VideoEngine::Performance;
+    lunanx::LogRuntimeEvent("android", "video_engine", "engine=" + std::to_string(static_cast<int>(settings.video_engine)) +
+        " history_level=" + std::to_string(history.level) + " height=" + std::to_string(settings.height) +
+        " fps=" + std::to_string(settings.fps) + " mbps=" + std::to_string(settings.mbps) +
+        " priority=" + std::to_string(static_cast<int>(settings.priority)) +
+        " low_latency=" + (setup.low_latency ? "yes" : "no"));
+    const auto started = Clock::now();
+    Video video(surface, settings, std::move(setup));
     Audio audio(settings);
+    // What the session teaches about the decoder, for the next ones.
+    struct Learn
+    {
+        Video& video;
+        lunanx::DecoderHistory& history;
+        Clock::time_point started;
+        bool failed = false;
+        ~Learn()
+        {
+            try
+            {
+                const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - started).count();
+                const lunanx::DecoderSessionReport report {static_cast<int>(seconds),
+                    static_cast<int>(video.QueueResets()), static_cast<int>(video.Restarts()), failed};
+                const auto next = lunanx::NextDecoderHistory(history, report);
+                if (next.level != history.level || next.clean_sessions != history.clean_sessions)
+                {
+                    lunanx::SaveDecoderHistory(next);
+                    lunanx::LogRuntimeEvent("android", "decoder_history", "level=" + std::to_string(next.level) +
+                        " clean=" + std::to_string(next.clean_sessions));
+                    ApplyDecoderCapability();
+                }
+            }
+            catch (...) {}
+        }
+    } learn {video, history, started};
     std::mutex status_mutex;
     std::string latest_status;
     lunanx::LunaStreamSession session(client, std::move(game), {
@@ -599,7 +813,10 @@ void Play(const lunanx::luna::LunaClient& client, lunanx::luna::Game game, ANati
         while (!session.Finished() && !cancelled())
         {
             if (const int error = video.Error())
+            {
+                learn.failed = true;
                 throw std::runtime_error(lunanx::TrFormat("MediaCodec a interrompu le décodage ({}).", {std::to_string(error)}));
+            }
             if (!rendering)
             {
                 std::string message;
@@ -619,7 +836,10 @@ void Play(const lunanx::luna::LunaClient& client, lunanx::luna::Game game, ANati
                 if (first_video == Clock::time_point{} && session.Stats().video_units > 0)
                     first_video = Clock::now();
                 if (first_video != Clock::time_point{} && Clock::now() - first_video > 12s && !rendering)
+                {
+                    learn.failed = true;
                     throw std::runtime_error("Le flux vidéo est reçu, mais MediaCodec n’a affiché aucune image.");
+                }
             }
             lunanx::input::GamepadState sent_input;
             lunanx::input::GamepadSlots extra;
@@ -678,6 +898,7 @@ void Play(const lunanx::luna::LunaClient& client, lunanx::luna::Game game, ANati
     const auto counters = session.Stats();
     lunanx::LogRuntimeEvent("android", "stream_metrics", "frames=" + std::to_string(video.Frames()) +
         " queue_resets=" + std::to_string(video.QueueResets()) +
+        " decoder_restarts=" + std::to_string(video.Restarts()) +
         " queue_peak=" + std::to_string(video.PeakQueue()) +
         " late_frames=" + std::to_string(video.LateFrames()) +
         " audio_underruns=" + std::to_string(audio.Underruns()) +

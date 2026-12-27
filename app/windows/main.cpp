@@ -11,6 +11,8 @@
 #include "core/i18n.hpp"
 #include "core/playback_preferences.hpp"
 #include "luna/amazon_auth.hpp"
+#include "ui/artwork_memory.hpp"
+#include "ui/byte_lru.hpp"
 #include "ui/image_cache.hpp"
 #include "ui/library_scene.hpp"
 #include "ui/space_stars.hpp"
@@ -88,7 +90,10 @@ std::string NetworkLabel()
 class Desktop final : public lunanx::ui::SceneHost
 {
   public:
-    Desktop() : scene_(*this) {}
+    Desktop() : scene_(*this)
+    {
+        decoded_.on_evict = [this](const std::string& address, ComPtr<IWICBitmap>&) { requested_.erase(address); };
+    }
 
     ~Desktop() override
     {
@@ -170,7 +175,9 @@ class Desktop final : public lunanx::ui::SceneHost
 
     bool ImageReady(const std::string& address) override
     {
-        if (decoded_.contains(address)) return decoded_[address] != nullptr;
+        if (decoded_.Find(address)) return true;
+        // Its bitmap on the GPU is enough to draw it.
+        if (bitmaps_.Contains(address)) return true;
         if (requested_.insert(address).second)
         {
             {
@@ -202,6 +209,9 @@ class Desktop final : public lunanx::ui::SceneHost
     bool TouchControls() override { return GetSystemMetrics(SM_MAXIMUMTOUCHES) > 0; }
     // The Windows decoder works in software: it can skip the deblocking filter.
     bool DeblockingChoice() override { return true; }
+    // The decoded artwork and its Direct2D bitmaps are kept under the
+    // « Cache des jaquettes » budget.
+    bool ArtworkCacheChoice() override { return true; }
 
     void SetFullscreen(bool fullscreen) override
     {
@@ -284,7 +294,7 @@ class Desktop final : public lunanx::ui::SceneHost
                 SetWindowPos(window, nullptr, suggested.left, suggested.top, suggested.right - suggested.left,
                              suggested.bottom - suggested.top, SWP_NOZORDER | SWP_NOACTIVATE);
                 self->target_.Reset();
-                self->bitmaps_.clear();
+                self->bitmaps_.Clear();
                 return 0;
             }
             case WM_GETMINMAXINFO:
@@ -469,8 +479,18 @@ class Desktop final : public lunanx::ui::SceneHost
                 {static_cast<UINT32>(client.right), static_cast<UINT32>(client.bottom)}, D2D1_PRESENT_OPTIONS_NONE};
             if (FAILED(factory_->CreateHwndRenderTarget(properties, window, target_.GetAddressOf()))) return;
             target_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-            bitmaps_.clear();
+            bitmaps_.Clear();
         }
+        // The artwork budgets, read again only when the settings were saved.
+        if (const auto revision = lunanx::PlaybackPreferencesRevision(); revision != preferences_revision_)
+        {
+            preferences_revision_ = revision;
+            const auto budget = lunanx::ui::CurrentArtworkBudget(lunanx::LoadPlaybackPreferences().artwork_cache_mb);
+            decoded_.SetBudget(budget.originals);
+            bitmaps_.SetBudget(budget.textures);
+        }
+        // Before the frame refers to them, the bitmaps drawn longest ago go.
+        bitmaps_.Trim();
         const auto size = target_->GetSize();
         const auto paints = scene_.Draw(size.width, size.height);
         target_->BeginDraw();
@@ -481,7 +501,7 @@ class Desktop final : public lunanx::ui::SceneHost
         if (target_->EndDraw() == D2DERR_RECREATE_TARGET)
         {
             target_.Reset();
-            bitmaps_.clear();
+            bitmaps_.Clear();
             Redraw();
         }
     }
@@ -661,12 +681,12 @@ class Desktop final : public lunanx::ui::SceneHost
 
     ComPtr<ID2D1Bitmap> Bitmap(const std::string& address)
     {
-        if (auto found = bitmaps_.find(address); found != bitmaps_.end()) return found->second;
-        auto decoded = decoded_.find(address);
-        if (decoded == decoded_.end() || !decoded->second) return {};
+        if (auto* found = bitmaps_.Find(address)) return *found;
+        auto* decoded = decoded_.Find(address);
+        if (!decoded || !*decoded) return {};
         ComPtr<ID2D1Bitmap> bitmap;
-        target_->CreateBitmapFromWicBitmap(decoded->second.Get(), nullptr, bitmap.GetAddressOf());
-        bitmaps_[address] = bitmap;
+        if (FAILED(target_->CreateBitmapFromWicBitmap(decoded->Get(), nullptr, bitmap.GetAddressOf()))) return {};
+        bitmaps_.Put(address, bitmap, PictureBytes(decoded->Get()), false);
         return bitmap;
     }
 
@@ -688,11 +708,19 @@ class Desktop final : public lunanx::ui::SceneHost
             try { picture = Decode(address); }
             catch (const std::exception&) {}
             Post([this, address, picture] {
-                decoded_[address] = picture;
+                // A picture that could not be had stays requested: not retried.
+                if (picture) decoded_.Put(address, picture, PictureBytes(picture.Get()));
                 Redraw();
             });
         }
         CoUninitialize();
+    }
+
+    static std::size_t PictureBytes(IWICBitmap* picture)
+    {
+        UINT width = 0, height = 0;
+        if (!picture || FAILED(picture->GetSize(&width, &height))) return 0;
+        return static_cast<std::size_t>(width) * height * 4;
     }
 
     ComPtr<IWICBitmap> Decode(const std::string& address)
@@ -754,8 +782,12 @@ class Desktop final : public lunanx::ui::SceneHost
     ComPtr<IDWriteFactory> write_;
     ComPtr<IWICImagingFactory> wic_;
     std::map<std::pair<int, int>, ComPtr<IDWriteTextFormat>> formats_;
-    std::map<std::string, ComPtr<IWICBitmap>> decoded_;
-    std::map<std::string, ComPtr<ID2D1Bitmap>> bitmaps_;
+    // The decoded artwork, and its bitmaps on the GPU, least recently drawn
+    // out first. A picture evicted from both is fetched again (from the disk
+    // cache) when it is next shown.
+    lunanx::ui::ByteLru<ComPtr<IWICBitmap>> decoded_ {48u << 20};
+    lunanx::ui::ByteLru<ComPtr<ID2D1Bitmap>> bitmaps_ {64u << 20};
+    unsigned preferences_revision_ = ~0u;
     // The starfield for the current size.
     std::vector<lunanx::ui::Star> stars_;
     float stars_width_ = 0, stars_height_ = 0;

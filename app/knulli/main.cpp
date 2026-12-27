@@ -13,6 +13,8 @@
 #include "core/i18n.hpp"
 #include "core/playback_preferences.hpp"
 #include "core/runtime_journal.hpp"
+#include "ui/artwork_memory.hpp"
+#include "ui/byte_lru.hpp"
 #include "ui/image_cache.hpp"
 #include "ui/library_scene.hpp"
 
@@ -137,14 +139,26 @@ class Handheld final : public lunanx::ui::SceneHost
     {
         if (!fonts_.Ready()) lunanx::LogRuntimeEvent("knulli", "fonts_missing", folder_ + "/fonts");
         // The interface is drawn on the GPU through SDL's renderer when it is
-        // OpenGL ES; the software rasteriser stays for a software renderer and
-        // as a runtime fallback. LUNAONE_UI_CPU=1 forces it, LUNAONE_UI_GPU=0
-        // disables the GPU path.
+        // a hardware one (OpenGL ES on the handhelds, whichever GPU: Mali,
+        // Adreno, PowerVR) and SDL has SDL_RenderGeometry; the software
+        // rasteriser stays for a software renderer, for an older SDL, and when
+        // the setting is off. LUNAONE_UI_CPU=1 (or LUNAONE_UI_GPU=0) forces it.
         SDL_RendererInfo renderer_info {};
         SDL_GetRendererInfo(renderer_, &renderer_info);
         const std::string name = renderer_info.name ? renderer_info.name : "";
-        gpu_ui_ = name == "opengles2" && std::getenv("LUNAONE_UI_CPU") == nullptr &&
-                  !(std::getenv("LUNAONE_UI_GPU") && std::string(std::getenv("LUNAONE_UI_GPU")) == "0");
+        const char* cpu = std::getenv("LUNAONE_UI_CPU");
+        const char* gpu = std::getenv("LUNAONE_UI_GPU");
+        const bool forced_cpu = (cpu && std::string(cpu) != "0") || (gpu && std::string(gpu) == "0");
+        const bool hardware = (renderer_info.flags & SDL_RENDERER_ACCELERATED) != 0 && name != "software";
+        gpu_ui_ = hardware && !forced_cpu && knulli::GpuAvailable();
+        lunanx::LogRuntimeEvent("knulli", "ui_renderer",
+                                std::string(gpu_ui_ ? "gpu" : "cpu") + " renderer=" + name +
+                                    (forced_cpu ? " forced_cpu=1" : "") +
+                                    (knulli::GpuAvailable() ? "" : " no_render_geometry=1"));
+        originals_.on_evict = [this](const std::string& address, std::shared_ptr<knulli::Bitmap>&) {
+            // Fetched again (from the card) when it is next needed.
+            requested_.erase(address);
+        };
     }
 
     ~Handheld() override
@@ -156,6 +170,8 @@ class Handheld final : public lunanx::ui::SceneHost
         images_ready_.notify_all();
         if (images_.joinable()) images_.join();
         if (controller_) SDL_GameControllerClose(controller_);
+        // The textures go before the renderer does.
+        knulli::ReleaseGpu();
         if (texture_) SDL_DestroyTexture(texture_);
     }
 
@@ -208,12 +224,15 @@ class Handheld final : public lunanx::ui::SceneHost
             // loop itself. Sleeping a fixed 16 ms on top of that made each
             // iteration about two vblanks long, so the interface ran at ~30 fps
             // with uneven gaps. Hold the loop near 60 Hz only for whatever time
-            // the frame did not already spend.
+            // the frame did not already spend, and wake at once for an event,
+            // so that a press on a still screen is answered without waiting.
             const auto spent = std::chrono::steady_clock::now() - frame_start;
             const auto budget = std::chrono::milliseconds(16);
             if (spent < budget)
-                SDL_Delay(static_cast<Uint32>(
-                    std::chrono::duration_cast<std::chrono::milliseconds>(budget - spent).count()));
+            {
+                const auto rest = std::chrono::duration_cast<std::chrono::milliseconds>(budget - spent).count();
+                if (rest > 0 && SDL_WaitEventTimeout(&event, static_cast<int>(rest))) Handle(event);
+            }
         }
     }
 
@@ -236,23 +255,20 @@ class Handheld final : public lunanx::ui::SceneHost
     bool ImageReady(const std::string& address) override
     {
         if (address == "lunaone:logo") return logo_.width > 0;
-        if (const auto found = images_cache_.find(address); found != images_cache_.end()) return found->second != nullptr;
+        if (originals_.Find(address)) return true;
         // A texture on the GPU is enough to draw it, even once the decoded
         // picture has been released, so the picture is not fetched again.
         if (gpu_ui_ && ui_gpu_ && knulli::HasTexture(address)) return true;
-        if (requested_.insert(address).second)
-        {
-            {
-                std::lock_guard lock(images_mutex_);
-                queue_.push_back(address);
-            }
-            images_ready_.notify_one();
-        }
+        Request(address);
         return false;
     }
 
     void Play(const lunanx::luna::LunaClient& client, const lunanx::luna::Game& game) override
     {
+        // The game has the memory: the interface's textures and resized
+        // pictures are made again afterwards, from the originals kept.
+        knulli::ReleaseGpu();
+        sized_.Clear();
         knulli::Screen screen {window_, renderer_, fonts_, folder_};
         struct Back
         {
@@ -417,6 +433,14 @@ class Handheld final : public lunanx::ui::SceneHost
         case SDL_WINDOWEVENT:
             dirty_ = true;
             break;
+        case SDL_RENDER_DEVICE_RESET:
+            // The GPU lost every texture: they are made again as they are drawn.
+            knulli::ReleaseGpu();
+            if (texture_) SDL_DestroyTexture(texture_);
+            texture_ = nullptr;
+            canvas_.reset();
+            dirty_ = true;
+            break;
         case SDL_TEXTINPUT:
             if (scene_.Typing()) scene_.TypeText(event.text.text);
             break;
@@ -456,10 +480,21 @@ class Handheld final : public lunanx::ui::SceneHost
     void Draw()
     {
         dirty_ = false;
-        ++frame_;
-        const auto preferences = lunanx::LoadPlaybackPreferences();
-        ui_gpu_ = preferences.ui_gpu;
-        artwork_cache_mb_ = preferences.artwork_cache_mb;
+        // The settings are read again only when they were saved, not each frame.
+        if (const auto revision = lunanx::PlaybackPreferencesRevision(); revision != preferences_revision_)
+        {
+            preferences_revision_ = revision;
+            const auto preferences = lunanx::LoadPlaybackPreferences();
+            if (ui_gpu_ != preferences.ui_gpu && gpu_ui_)
+                lunanx::LogRuntimeEvent("knulli", "ui_renderer", preferences.ui_gpu ? "gpu setting=1" : "cpu setting=0");
+            ui_gpu_ = preferences.ui_gpu;
+            // Back on the software path the GPU's textures are of no use.
+            if (!ui_gpu_) knulli::ReleaseGpu();
+            const auto budget = lunanx::ui::CurrentArtworkBudget(preferences.artwork_cache_mb);
+            originals_.SetBudget(budget.originals);
+            sized_.SetBudget(budget.resized);
+            knulli::SetGpuTextureBudget(budget.textures);
+        }
         int width = 0, height = 0;
         SDL_GetRendererOutputSize(renderer_, &width, &height);
         if (width <= 0 || height <= 0) return;
@@ -476,11 +511,13 @@ class Handheld final : public lunanx::ui::SceneHost
             SDL_RenderClear(renderer_);
             if (knulli::RenderGpu(renderer_, fonts_, paints, image, width, height))
             {
+                if (knulli::GpuWantsAnotherFrame()) dirty_ = true;
                 if (capture_) SavePixels();
                 SDL_RenderPresent(renderer_);
                 return;
             }
             gpu_ui_ = false;
+            lunanx::LogRuntimeEvent("knulli", "ui_renderer", "cpu fallback=1");
         }
         if (!canvas_ || canvas_->Width() != width || canvas_->Height() != height)
         {
@@ -504,59 +541,32 @@ class Handheld final : public lunanx::ui::SceneHost
     {
         const knulli::Bitmap* original = nullptr;
         if (address == "lunaone:logo") original = logo_.width > 0 ? &logo_ : nullptr;
-        else if (const auto found = images_cache_.find(address); found != images_cache_.end() && found->second)
+        else if (auto* found = originals_.Find(address)) original = found->get();
+        else if (width > 0 && height > 0)
         {
-            images_used_[address] = frame_;
-            original = found->second.get();
+            // Drawn from a texture too small for this size: the picture again.
+            Request(address);
+            return nullptr;
         }
         if (!original || width <= 0 || height <= 0 || (width == original->width && height == original->height))
             return original;
+        // Keep a screen or two of resized art (the « Cache des jaquettes »
+        // budget), not every size seen: a backdrop is several megabytes.
         const auto key = address + "@" + std::to_string(width) + "x" + std::to_string(height);
-        if (const auto found = sized_.find(key); found != sized_.end()) return &found->second;
-        // Keep a screen or two of resized art, not sixty entries: a backdrop
-        // entry is several megabytes, so a count alone would let a long session
-        // hold hundreds of them.
-        constexpr std::size_t kMaximumSizedBytes = 24 * 1024 * 1024;
-        const std::size_t bytes = static_cast<std::size_t>(width) * height * sizeof(std::uint32_t);
-        if (sized_bytes_ + bytes > kMaximumSizedBytes)
-        {
-            sized_.clear();
-            sized_bytes_ = 0;
-        }
-        sized_bytes_ += bytes;
-        return &sized_.emplace(key, knulli::Resize(*original, width, height)).first->second;
+        if (auto* found = sized_.Find(key)) return found;
+        return &sized_.Put(key, knulli::Resize(*original, width, height),
+                           static_cast<std::size_t>(width) * height * sizeof(std::uint32_t));
     }
 
-    // Keep the decoded originals under a byte budget, dropping the ones drawn
-    // longest ago first. On the GPU path the pictures that have been drawn live
-    // on as textures, so an original is only needed to build one: this stays
-    // small, and a picture is fetched again only once its texture is gone too.
-    void TrimImages()
+    // Fetches the picture, from the card or the network, unless it is on its way.
+    void Request(const std::string& address)
     {
-        // The size the player chose for the decoded artwork, in MB.
-        const std::size_t budget =
-            static_cast<std::size_t>(std::clamp(artwork_cache_mb_, 8, 256)) * 1024 * 1024;
-        while (images_bytes_ > budget)
+        if (!requested_.insert(address).second) return;
         {
-            auto oldest = images_cache_.end();
-            std::uint64_t least = ~std::uint64_t(0);
-            for (auto it = images_cache_.begin(); it != images_cache_.end(); ++it)
-            {
-                if (!it->second) continue;
-                const auto used = images_used_.find(it->first);
-                const std::uint64_t when = used != images_used_.end() ? used->second : 0;
-                if (when < least)
-                {
-                    least = when;
-                    oldest = it;
-                }
-            }
-            if (oldest == images_cache_.end()) break;
-            images_bytes_ -= static_cast<std::size_t>(oldest->second->width) * oldest->second->height * sizeof(std::uint32_t);
-            requested_.erase(oldest->first);
-            images_used_.erase(oldest->first);
-            images_cache_.erase(oldest);
+            std::lock_guard lock(images_mutex_);
+            queue_.push_back(address);
         }
+        images_ready_.notify_one();
     }
 
     // Artwork from Amazon's image hosts, decoded off the interface thread.
@@ -589,14 +599,14 @@ class Handheld final : public lunanx::ui::SceneHost
             }
             catch (const std::exception&) {}
             Post([this, address, picture] {
-                if (const auto found = images_cache_.find(address); found != images_cache_.end() && found->second)
-                    images_bytes_ -=
-                        static_cast<std::size_t>(found->second->width) * found->second->height * sizeof(std::uint32_t);
+                // The decoded originals stay under their budget, the least
+                // recently drawn going first. On the GPU path a drawn picture
+                // lives on as a texture, so an original is only needed to make
+                // one, and is fetched again only once its textures are gone too.
+                // A picture that could not be had stays requested: not retried.
                 if (picture)
-                    images_bytes_ += static_cast<std::size_t>(picture->width) * picture->height * sizeof(std::uint32_t);
-                images_cache_[address] = picture;
-                images_used_[address] = frame_;
-                TrimImages();
+                    originals_.Put(address, picture,
+                                   static_cast<std::size_t>(picture->width) * picture->height * sizeof(std::uint32_t));
                 dirty_ = true;
             });
         }
@@ -613,10 +623,10 @@ class Handheld final : public lunanx::ui::SceneHost
     bool running_ = true, dirty_ = true;
     // Draw the interface on the GPU (SDL renderer) instead of the software rasteriser.
     bool gpu_ui_ = false;
-    // The "Interface sur le GPU" setting, read once a frame.
+    // The « Interface sur le GPU » setting.
     bool ui_gpu_ = true;
-    // The "Cache des jaquettes" setting, in MB, read once a frame.
-    int artwork_cache_mb_ = 48;
+    // The settings last read; ~0 before the first frame.
+    unsigned preferences_revision_ = ~0u;
     bool capture_ = false;
     bool snapshot_ = false;
     std::string snapshot_path_;
@@ -626,12 +636,9 @@ class Handheld final : public lunanx::ui::SceneHost
     knulli::LeaveButtons leave_;
     std::mutex posted_mutex_;
     std::deque<std::function<void()>> posted_;
-    std::map<std::string, std::shared_ptr<knulli::Bitmap>> images_cache_;
-    std::map<std::string, std::uint64_t> images_used_;
-    std::size_t images_bytes_ = 0;
-    std::uint64_t frame_ = 0;
-    std::map<std::string, knulli::Bitmap> sized_;
-    std::size_t sized_bytes_ = 0;
+    // Decoded artwork and its resized copies, each under its byte budget.
+    lunanx::ui::ByteLru<std::shared_ptr<knulli::Bitmap>> originals_ {48u << 20};
+    lunanx::ui::ByteLru<knulli::Bitmap> sized_ {24u << 20};
     std::set<std::string> requested_;
     std::deque<std::string> queue_;
     std::mutex images_mutex_;

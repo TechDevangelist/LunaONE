@@ -41,7 +41,7 @@ import java.util.concurrent.Executors;
 // (cpp/scene_bridge.cpp): its paints drawn here, touch, a remote, a keyboard
 // and a controller sent to it.
 final class SceneView extends View {
-    static native void nativeCreate(boolean touch, boolean tv, float scale, boolean decoder);
+    static native void nativeCreate(boolean touch, boolean tv, boolean portal, float scale, boolean decoder);
     static native void nativeDestroy();
     static native Object[] nativeDraw(float width, float height);
     static native boolean nativeAnimating();
@@ -60,6 +60,7 @@ final class SceneView extends View {
     static native void nativeEnded(String error);
     static native byte[] nativeImageBytes(String address);
     static native void nativeForgetImage(String address);
+    static native int[] nativeUiSettings();
 
     // What the screen asks of the activity.
     interface Owner {
@@ -475,6 +476,7 @@ final class SceneView extends View {
                 if (padCheck-- <= 0) {
                     padConnected = MainActivity.controllerConnected();
                     padCheck = 60;
+                    applyUiSettings();
                 }
                 boolean held = (padButtons | padHat) != 0 || leftTriggerKey || rightTriggerKey;
                 nativeGamepad(padConnected || held, padButtons | padHat, leftTriggerKey ? 255 : padLeft,
@@ -488,6 +490,31 @@ final class SceneView extends View {
             Choreographer.getInstance().postFrameCallback(this);
         }
     };
+
+    // « Interface sur le GPU » and « Cache des jaquettes »: Android's hardware
+    // renderer or software drawing, and the pictures' memory, both applied
+    // as soon as they change.
+    private int uiGpu = -1, cacheMb = -1;
+
+    private void applyUiSettings() {
+        int[] settings = nativeUiSettings();
+        if (settings == null || settings.length < 2) return;
+        if (settings[0] != uiGpu) {
+            uiGpu = settings[0];
+            setLayerType(uiGpu != 0 ? LAYER_TYPE_NONE : LAYER_TYPE_SOFTWARE, null);
+        }
+        if (settings[1] > 0 && settings[1] != cacheMb) {
+            cacheMb = settings[1];
+            images.resize(cacheMb * 1024 * 1024);
+        }
+    }
+
+    // A game starts, or Android asks for memory: the pictures not on screen
+    // go. They come back from the disk cache.
+    void trimImages(boolean all) {
+        if (all) images.evictAll();
+        else images.trimToSize(images.maxSize() / 4);
+    }
 
     private void tick() {
         if (ticking || !isAttachedToWindow() || getVisibility() != VISIBLE) return;

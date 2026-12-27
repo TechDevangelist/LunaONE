@@ -199,4 +199,33 @@ int main()
     assert(rate == 20'000'000);
     rate = receive_bitrate_next(rate, 25'000'000, 0, 0, 0, 10, maximum, &history);
     assert(rate == 25'000'000);
+
+    // Maximum and a delay that grows (the sender's queue filling): 85 % after
+    // 2 s of an RTT 40 ms over its floor, held 3 s, then a climb of 6 % a
+    // second back to the ceiling. A delay under the margin changes nothing.
+    history = {};
+    rate = receive_bitrate_next(25'000'000, 25'000'000, 0, 0, 0, 20, maximum, &history);
+    for (int sample = 0; sample < 10; ++sample)
+        rate = receive_bitrate_next(rate, 25'000'000, 0, 0, 0, 55, maximum, &history);
+    assert(rate == 25'000'000);
+    history = {};
+    rate = receive_bitrate_next(25'000'000, 25'000'000, 0, 0, 0, 20, maximum, &history);
+    for (int sample = 0; sample < 3; ++sample)
+        rate = receive_bitrate_next(rate, 25'000'000, 0, 0, 0, 90, maximum, &history);
+    assert(rate == 25'000'000);
+    rate = receive_bitrate_next(rate, 25'000'000, 0, 0, 0, 90, maximum, &history);
+    assert(rate == 21'250'000);
+    for (int sample = 0; sample < 6; ++sample)
+        rate = receive_bitrate_next(rate, 25'000'000, 0, 0, 0, 20, maximum, &history);
+    assert(rate == 21'250'000);
+    rate = receive_bitrate_next(rate, 25'000'000, 0, 0, 0, 20, maximum, &history);
+    rate = receive_bitrate_next(rate, 25'000'000, 0, 0, 0, 20, maximum, &history);
+    assert(rate > 21'250'000 && rate < 25'000'000);
+    for (int sample = 0; sample < 40; ++sample)
+        rate = receive_bitrate_next(rate, 25'000'000, 0, 0, 0, 20, maximum, &history);
+    assert(rate == 25'000'000);
+    // Lasting delay: never under half of the ceiling.
+    for (int sample = 0; sample < 400; ++sample)
+        rate = receive_bitrate_next(rate, 25'000'000, 0, 0, 0, 400, maximum, &history);
+    assert(rate >= 12'500'000);
 }

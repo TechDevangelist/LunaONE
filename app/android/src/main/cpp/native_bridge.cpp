@@ -535,6 +535,27 @@ extern "C" JNIEXPORT void JNICALL Java_app_lunacore_android_MainActivity_nativeS
     lunanx::SetDeviceDisplay({height, refresh});
 }
 
+// What DeviceVideo.java read of the decoder and the memory, once at start.
+extern "C" JNIEXPORT void JNICALL Java_app_lunacore_android_MainActivity_nativeSetDeviceVideo(
+    JNIEnv* env, jclass, jstring decoder, jboolean hardware, jboolean low_latency, jint max_height,
+    jint max_height_at_60, jint max_fps, jboolean modest, jint memory_mb)
+{
+    try
+    {
+        lunaone::android::DeviceVideo device;
+        device.decoder = decoder ? Utf8(env, decoder) : std::string();
+        device.hardware = hardware;
+        device.low_latency_feature = low_latency;
+        device.max_height = max_height;
+        device.max_height_at_60 = max_height_at_60;
+        device.max_fps = max_fps;
+        device.modest = modest;
+        device.memory_mb = memory_mb;
+        lunaone::android::SetDeviceVideo(std::move(device));
+    }
+    catch (const std::exception& error) { Throw(env, error); }
+}
+
 // Controller selection and disconnection, for the runtime journal.
 extern "C" JNIEXPORT void JNICALL Java_app_lunacore_android_MainActivity_nativeLog(
     JNIEnv* env, jclass, jstring event, jstring detail)

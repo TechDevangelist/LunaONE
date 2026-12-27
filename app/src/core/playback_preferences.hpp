@@ -30,6 +30,13 @@ inline constexpr std::array KeyboardSizes{40, 50, 60, 70, 80, 90, 100};
 inline constexpr std::array KeyboardOpacities{20, 30, 40, 50, 60, 70, 80, 90, 100};
 
 enum class PlaybackDecoder { Automatic, Hardware, Software };
+// How the video engine trades latency for steadiness. Automatic follows what
+// the device's decoder can do (Android measures it); Performance asks for the
+// lowest latency (the decoder's low-latency modes, real-time priority);
+// Compatibility keeps an old device steady: the decoder in its standard mode,
+// a lighter stream (720p, 30 FPS, 10 Mbit/s at most) and a bitrate that
+// follows the network's delay.
+enum class VideoEngine { Automatic = 0, Performance = 1, Compatibility = 2 };
 // How the keyboard and the mouse play in a game. Automatic: as a keyboard and
 // a mouse in the games Luna lists for them, as a controller in the others.
 enum class KeyboardMode { Automatic = 0, Controller = 1, KeyboardMouse = 2 };
@@ -124,11 +131,14 @@ struct PlaybackPreferences
     // Draw the interface on the GPU (SDL's OpenGL ES renderer) instead of the
     // software rasteriser, which cannot hold 60 fps on the RK3566 handhelds. On
     // by default; a software renderer falls back to the rasteriser anyway.
+    // LUNAONE_UI_CPU=1 forces the rasteriser too.
     bool ui_gpu = true;
-    // KNULLI/RK3566: how much memory the decoded artwork may hold, in MB. The
+    // How much memory the decoded artwork may hold, in MB (ui::ArtworkCacheSizes),
+    // 0 for automatic: from the device's memory (ui/artwork_memory.hpp). The
     // pictures that are drawn live on as GPU textures, so this only bounds the
     // decoded copies; a higher value re-loads art less while browsing.
-    int artwork_cache_mb = 48;
+    int artwork_cache_mb = 0;
+    VideoEngine video_engine = VideoEngine::Automatic;
     // How far the mouse and the sticks move the game, in percent of what
     // they send: below 100 % slower and finer, above faster.
     int mouse_sensitivity = 100;
@@ -172,6 +182,28 @@ struct DeviceDisplay
 };
 void SetDeviceDisplay(DeviceDisplay display);
 DeviceDisplay CurrentDeviceDisplay();
+// What the device's video decoder sustains, as the player measured or knows
+// it (Android reads MediaCodec's performance points and remembers sessions
+// where the decoder fell behind); 0 means no known limit. The Automatic video
+// engine keeps the stream within it, Performance ignores it.
+struct DecoderCapability
+{
+    int max_height = 0;
+    int max_fps = 0;
+    int max_mbps = 0;
+    // The highest resolution it decodes at 60 FPS: a stream asked at 60 FPS
+    // keeps them and comes down to it.
+    int max_height_at_60 = 0;
+    // An old or slow device: its bitrate follows the network's delay
+    // (Automatic mode) instead of holding the ceiling.
+    bool modest = false;
+};
+void SetDecoderCapability(DecoderCapability capability);
+DecoderCapability CurrentDecoderCapability();
+// The stream within the engine's limits: Compatibility caps it at 720p,
+// 30 FPS and 10 Mbit/s with the Automatic bitrate mode; Automatic applies
+// the decoder's capability.
+PlaybackPreferences WithinVideoEngine(PlaybackPreferences settings, DecoderCapability capability);
 // Resolution, frame rate, bitrate and mode chosen by the automatic mode. Luna
 // streams at most 1080p, so a larger screen gets 1080p and the interface,
 // drawn at the screen's own resolution, stays separate from the stream.
@@ -209,6 +241,10 @@ std::vector<PlaybackChoice> PlaybackChoices(const PlaybackPreferences& settings,
                                             bool touch_choice = false, bool keyboard_choice = true,
                                             bool text_size_choice = false, bool low_latency_choice = false,
                                             bool deblocking_choice = false, bool mouse_choice = true,
-                                            bool gpu_ui_choice = false, bool artwork_cache_choice = false);
+                                            bool gpu_ui_choice = false, bool artwork_cache_choice = false,
+                                            bool video_engine_choice = false);
+// Counts the saves of the preferences, so a player can read them again only
+// when they changed instead of once a frame.
+unsigned PlaybackPreferencesRevision();
 const char* PlaybackSectionTitle(PlaybackSection section);
 }

@@ -208,6 +208,7 @@ std::vector<std::vector<Point>> IconStrokes(const std::string& name)
 
 LibraryScene::LibraryScene(SceneHost& host) : host_(host)
 {
+    family_ = host_.DefaultControllerFamily();
     text_scale_ = static_cast<float>(LoadPlaybackPreferences().text_size) / 100;
 }
 
@@ -1675,7 +1676,7 @@ std::vector<PlaybackChoice> LibraryScene::SettingsChoices(const PlaybackPreferen
     return PlaybackChoices(preferences, host_.DecoderChoice(), host_.FilterChoice(), host_.FullscreenChoice(),
                            host_.TouchControls(), host_.KeyboardInGame(), true, host_.LowLatencyChoice(),
                            host_.DeblockingChoice(), host_.MouseInGame(), host_.GpuUiChoice(),
-                           host_.ArtworkCacheChoice());
+                           host_.ArtworkCacheChoice(), host_.VideoEngineChoice());
 }
 
 // The settings screen, as on the Mac: categories on the left, the rows of the

@@ -2,15 +2,15 @@
   <img width="300" alt="LunaONE logo" src="app/resources/LunaONEIcon.png" />
 </p>
 
-<h1 align="center">LunaONE V2.0.3</h1>
+<h1 align="center">LunaONE V2.1</h1>
 
 <p align="center">
   <strong>Amazon Luna as a native app, on almost any device with an internet connection.</strong><br>
-  macOS · Windows · Linux · FreeBSD · iPhone &amp; iPad · Android · Google TV · KNULLI handhelds
+  macOS · Windows · Linux · FreeBSD · iPhone &amp; iPad · Android · Google TV · PlayStation Portal · KNULLI handhelds
 </p>
 
 <p align="center">
-  <a href="https://github.com/kazar-root/LunaONE/releases/latest"><img alt="Download V2.0.3" src="https://img.shields.io/badge/download-V2.0.3-7c4dff"></a>
+  <a href="https://github.com/kazar-root/LunaONE/releases/latest"><img alt="Download V2.1" src="https://img.shields.io/badge/download-V2.1-7c4dff"></a>
   <a href="LICENSE"><img alt="License: GPL-3.0" src="https://img.shields.io/badge/license-GPL--3.0-5b3fd6"></a>
 </p>
 
@@ -32,21 +32,36 @@ Play the way you like:
 
 ## Download
 
-**[Get LunaONE V2.0.3 for iPhone and iPad](https://github.com/kazar-root/LunaONE/releases/tag/V2.0.3)**. This update adds launch cancellation on iOS and iPadOS. For all other devices, the current downloads remain available in **[V2.0.2](https://github.com/kazar-root/LunaONE/releases/tag/V2.0.2)**.
+**[Get LunaONE V2.1](https://github.com/kazar-root/LunaONE/releases/tag/V2.1)** for every device below.
 
 | Device | File |
 | --- | --- |
-| Mac (Apple Silicon and Intel, macOS 13+) | `LunaONE-V2.0.2-macOS-universal.zip` |
-| Windows 10/11 | `LunaONE-V2.0.2-Windows-x64.zip` or `LunaONE-V2.0.2-Windows-arm64.zip` |
-| Linux (ARM64) | `LunaONE-V2.0.2-Linux-Alpine-arm64.tar.gz` |
-| FreeBSD 14.4+ and 15 | `LunaONE-V2.0.2-FreeBSD-amd64.tar.gz` or `LunaONE-V2.0.2-FreeBSD-aarch64.tar.gz` |
-| Android 8+, Google TV | `LunaONE-V2.0.2-Android-GoogleTV.apk` |
-| iPhone and iPad (iOS 17+) | `LunaONE-V2.0.3-iOS-unsigned.ipa`, installed with AltStore or Sideloadly |
-| Anbernic handhelds with KNULLI | `LunaONE-V2.0.2-KNULLI-aarch64.zip`, see [docs/KNULLI.md](docs/KNULLI.md) |
+| Mac (Apple Silicon and Intel, macOS 13+) | `LunaONE-V2.1-macOS-universal.zip` |
+| Windows 10/11 | `LunaONE-V2.1-Windows-x64.zip` or `LunaONE-V2.1-Windows-arm64.zip` |
+| Linux (ARM64) | `LunaONE-V2.1-Linux-Alpine-arm64.tar.gz` |
+| FreeBSD 14.4+ and 15 | `LunaONE-V2.1-FreeBSD-amd64.tar.gz` or `LunaONE-V2.1-FreeBSD-aarch64.tar.gz` |
+| Android 8+, Google TV | `LunaONE-V2.1-Android-GoogleTV.apk` |
+| PlayStation Portal (Android edition for the Portal) | `LunaONE-V2.1-Android-PSPortal.apk`, see [docs/PLAYSTATION.md](docs/PLAYSTATION.md) |
+| iPhone and iPad (iOS 17+) | `LunaONE-V2.1-iOS-unsigned.ipa`, installed with AltStore or Sideloadly |
+| Linux handhelds: Anbernic with KNULLI, ROCKNIX and others (aarch64) | `LunaONE-V2.1-KNULLI-aarch64.zip`, see [docs/KNULLI.md](docs/KNULLI.md) |
 
 The release page explains how to install each one. Once installed, **Settings › About › Check for updates** keeps LunaONE up to date.
 
 **Nintendo Switch and Switch 2** versions are available from the [LunaNX repository](https://github.com/kazar-root/LunaNX).
+
+## New in V2.1
+
+**A smoother interface on handhelds, and a stream that adapts on modest Android devices.** Full list in [CHANGELOG.md](CHANGELOG.md).
+
+- **The interface on the GPU** (Anbernic, ROCKNIX and other Linux handhelds). The library is now drawn by the handheld's graphics chip through SDL (OpenGL ES) instead of pixel by pixel by the processor. On a Powkiddy RGB30 (RK3566), a frame went from 113–215 ms to about 6.6 ms: the library runs at 60 FPS, with the same look and animations. **Settings › Advanced settings › Interface › Interface on the GPU** (on by default) switches back to the processor, which LunaONE also does by itself when the GPU path is not available. This renderer was written by **Kronos256** ([pull request #9](https://github.com/kazar-root/LunaONE/pull/9)); V2.1 extends it to the on-screen keyboard and the starry sky. Details in [docs/KNULLI.md](docs/KNULLI.md#interface-on-the-gpu-v21).
+- **Android: a video engine that fits the device.** LunaONE measures what the H.264 decoder can sustain and keeps the automatic quality within it. It lowers the bitrate when the decoder falls behind, restarts a stalled decoder in a safer mode, and remembers devices that struggled. On a Xiaomi Mi A3, the delay no longer builds up until the picture freezes. **Settings › Advanced settings › Video optimization › Video engine**: **Automatic** (default), **Performance** or **Compatibility** (at most 720p at 30 FPS, for old Qualcomm and MediaTek chips). Details in [docs/ANDROID.md](docs/ANDROID.md#video-engine-and-decoder-recovery-v21).
+- **Memory that stays flat.** The interface's pictures are kept in bounded caches on every platform, the one drawn longest ago going first, so a long browse of the library no longer makes memory grow. **Settings › Advanced settings › Interface › Artwork cache** sets their size: **Automatic** (from the device's memory), 24, 48, 64, 96 or 128 MB. Android also gives the pictures back when a game starts or the system asks for memory.
+- **Quicker navigation with a controller.** A direction held repeats after 250 ms, then every 60 ms (Kronos256). On handhelds, a press on a still screen is answered at once, and the settings file is no longer read on every frame.
+- **Maximum quality mode** now lowers its bitrate request when the network delay keeps growing, instead of holding the ceiling.
+- **A PlayStation Portal edition.** `LunaONE-V2.1-Android-PSPortal.apk` is the Android app set up for the Portal's 8-inch 1080p screen and built-in controls: landscape only, PlayStation button names (✕ ○ □ △, L1/R1) from the first screen, no on-screen controller, and updates from its own file. It works on a PS Portal that can install Android apps (a Portal as sold cannot) and on any Android 8+ device. It has not been tried on a real Portal yet. There is no PS5 version. Details in [docs/PLAYSTATION.md](docs/PLAYSTATION.md).
+- **The app icons** keep the purple LunaONE logo on every system; inside the app, the night logo of V2.0 stays.
+
+Thank you to **Kronos256** for the idea of this update, above all for the handhelds: LunaONE's developer does not own the ones it was made on. The GPU interface, the memory limits and the faster key repeat come from Kronos256's work.
 
 ## New in V2.0.3
 
@@ -246,6 +261,6 @@ How it works, the source layout and build instructions are in [docs/DEVELOPMENT.
 
 LunaONE is created by **KazaR-RooT** and released under the [GPL-3.0](LICENSE). It grew out of **[LunaNX](https://github.com/kazar-root/LunaNX)**, the Amazon Luna client for the Nintendo Switch.
 
-Thanks to **DarkevilPT** for the design of V2.0, and to **Kronos256** for the idea of the **Video optimization** settings (deblocking filter and low latency mode), which greatly improve performance on some Anbernic handhelds, and for reporting the keyboard, mouse, Windows and bitrate issues fixed in V1.4. Third-party components keep their own licenses: see [NOTICE](NOTICE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Game artwork belongs to its rights holders.
+Thanks to **DarkevilPT** for the design of V2.0, to **Kronos256** for the idea of V2.1 and the GPU interface of the handhelds with its memory limits and for the idea of the **Video optimization** settings (deblocking filter and low latency mode), which greatly improve performance on some Anbernic handhelds, and for reporting the keyboard, mouse, Windows and bitrate issues fixed in V1.4. Third-party components keep their own licenses: see [NOTICE](NOTICE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Game artwork belongs to its rights holders.
 
 <p align="center"><sub>LunaONE is not affiliated with, endorsed by or sponsored by Amazon or Amazon Luna.</sub></p>

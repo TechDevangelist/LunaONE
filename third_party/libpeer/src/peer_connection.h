@@ -195,6 +195,13 @@ int peer_connection_request_video_keyframe(PeerConnection* pc);
 void peer_connection_set_receive_bitrate(PeerConnection* pc, uint32_t max_bps,
                                          uint32_t initial_bps, int mode);
 
+/**
+ * @brief A new REMB ceiling during the session, in bit/s, keeping the mode's
+ * history: the player lowers it while its decoder falls behind and raises it
+ * back once it keeps up. Call it from the thread that runs peer_connection_loop.
+ */
+void peer_connection_set_receive_ceiling(PeerConnection* pc, uint32_t max_bps);
+
 void peer_connection_set_remote_description(PeerConnection* pc, const char* sdp, SdpType sdp_type);
 
 void peer_connection_set_local_description(PeerConnection* pc, const char* sdp, SdpType sdp_type);

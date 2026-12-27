@@ -12,6 +12,7 @@
 #include "luna/recent_games.hpp"
 #include "stream/audio/AudioRtpUtils.hpp"
 #include "stream/audio/AudioReorderBuffer.hpp"
+#include "stream/decoder_pressure.hpp"
 #include "stream/network_loop_policy.hpp"
 
 #include "peer.h"
@@ -250,7 +251,11 @@ struct LunaStreamSession::Connection
         {
             if (self.owner.callbacks_.video &&
                 !self.owner.callbacks_.video({packet->data, packet->size}, packet->timestamp))
+            {
+                // The player could not take the picture: its decoder is behind.
+                self.owner.ReportDecoderOverload();
                 self.awaiting_keyframe = self.needs_keyframe = true;
+            }
         }
         catch (...) { self.callback_failed = true; }
     }
@@ -998,6 +1003,8 @@ void LunaStreamSession::Stream(Connection& connection)
     peer_connection_set_receive_bitrate(peer, display_.max_bitrate, display_.start_bitrate,
         preferences_.priority == PlaybackPriority::Stable ? RECEIVE_BITRATE_STABLE :
         preferences_.priority == PlaybackPriority::Maximum ? RECEIVE_BITRATE_MAXIMUM : RECEIVE_BITRATE_AUTOMATIC);
+    // The ceiling comes down while the player's decoder falls behind.
+    video::DecoderPressure decoder_pressure(display_.max_bitrate);
     LogRuntimeEvent("luna", "stream_transport", "region=" + job.region + " routing=" + job.routing);
     Report("Connecting to Luna over WebRTC in " + job.region);
 
@@ -1261,6 +1268,12 @@ void LunaStreamSession::Stream(Connection& connection)
             {
                 last_ping = now;
                 connection.Send(kClientChannel, input::EncodePing(input::WallClockMilliseconds()));
+            }
+            if (const auto ceiling = decoder_pressure.Update(decoder_overloads_.load(std::memory_order_relaxed), now))
+            {
+                peer_connection_set_receive_ceiling(peer, ceiling);
+                LogRuntimeEvent("luna", "decoder_pressure", "ceiling_kbps=" + std::to_string(ceiling / 1000) +
+                    " overloads=" + std::to_string(decoder_overloads_.load(std::memory_order_relaxed)));
             }
             if (!connection.awaiting_keyframe) last_picture = connection.last_video;
             // While the picture is frozen, ask again once a keyframe could have

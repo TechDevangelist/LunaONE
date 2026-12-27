@@ -39,6 +39,9 @@ UpdateInfo FindUpdate(std::string_view installed = InstalledVersion());
 // app must be signed again, and Linux builds made against glibc, since the
 // Linux release is built on Alpine (musl).
 std::string_view UpdateAssetSuffix();
+// An Android edition with its own APK (the PlayStation Portal one) updates
+// from that file rather than the usual one. Called once, at start-up.
+void SetUpdateAssetSuffix(std::string suffix);
 // Downloads the update's file and checks its size and its SHA-256, the one
 // GitHub gives or else the release's SHA256SUMS.txt. Throws with a translated
 // message.

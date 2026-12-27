@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "canvas.hpp"
+#include "ui/byte_lru.hpp"
 #include "ui/space_stars.hpp"
 
 #define STB_TRUETYPE_IMPLEMENTATION
@@ -829,11 +830,19 @@ void Render(Canvas& canvas, Fonts& fonts, const std::vector<Paint>& paints,
 // ---------------------------------------------------------------------------
 // The same paints, on the GPU through SDL's renderer (OpenGL ES on the
 // handhelds): the software rasteriser above cannot hold 60 fps on the RK3566.
-// Textures are cached per glyph, per image and per corner radius.
+// Kronos256 wrote this renderer for the Powkiddy RGB30 (pull request #9):
+// glyphs, pictures and corners become textures once, and each frame is drawn
+// with SDL_RenderCopy and SDL_RenderGeometry. The few shapes that are
+// simpler to rasterise (the keyboard's paths, the starfield, the violet
+// backdrop) are rasterised once by the code above and kept as textures too.
+// Every cache is bounded, and ReleaseGpu() empties them all.
 // ---------------------------------------------------------------------------
 namespace
 {
-using RenderGeometryFn = int (*)(SDL_Renderer*, const SDL_Texture*, const SDL_Vertex*, int, const int*, int);
+using lunanx::ui::Point;
+
+// Looked up at run time: the handhelds' SDL may predate 2.0.18.
+using RenderGeometryFn = int (*)(SDL_Renderer*, SDL_Texture*, const SDL_Vertex*, int, const int*, int);
 
 RenderGeometryFn RenderGeometry()
 {
@@ -846,6 +855,75 @@ const std::vector<std::uint32_t>& ShadeStops()
     static const std::vector<std::uint32_t> stops = {0xbd110f1d, 0x55100d1c, 0x28100c17, 0xd8090612, 0xff090611};
     return stops;
 }
+
+// A picture uploaded for one box: drawn at full_w × full_h, of which the
+// texture holds the part the box shows, its corners already rounded.
+struct ImageTexture
+{
+    SDL_Texture* texture = nullptr;
+    int full_w = 0, full_h = 0, crop_x = 0, crop_y = 0, crop_w = 0, crop_h = 0;
+};
+
+// A path's fill or edge as a white coverage mask, drawn tinted.
+struct MaskTexture
+{
+    SDL_Texture* texture = nullptr;
+    int width = 0, height = 0;
+};
+
+struct Gpu
+{
+    SDL_Renderer* renderer = nullptr;
+    std::unordered_map<int, SDL_Texture*> corners;
+    std::unordered_map<int, SDL_Texture*> shades;
+    lunanx::ui::ByteLru<SDL_Texture*> glyphs {8u << 20};
+    lunanx::ui::ByteLru<ImageTexture> images {32u << 20};
+    lunanx::ui::ByteLru<MaskTexture> masks {4u << 20};
+    // The image keys of each address: while one is cached the host may let
+    // the decoded picture go, and the picture is not fetched again.
+    std::unordered_map<std::string, std::vector<std::string>> address_keys;
+    SDL_Texture* space = nullptr;
+    int space_w = 0, space_h = 0;
+    SDL_Texture* backdrop = nullptr;
+    int backdrop_w = 0, backdrop_h = 0;
+    // Pictures resized and uploaded this frame, and whether some had to wait.
+    int uploads = 0;
+    bool pending = false;
+};
+
+std::string AddressOfKey(const std::string& key)
+{
+    const auto at = key.rfind('@');
+    return at == std::string::npos ? key : key.substr(0, at);
+}
+
+// Never destroyed: its textures go with ReleaseGpu(), before the renderer.
+Gpu& State()
+{
+    static Gpu* gpu = [] {
+        auto* state = new Gpu;
+        state->glyphs.on_evict = [](const std::string&, SDL_Texture*& texture) {
+            if (texture) SDL_DestroyTexture(texture);
+        };
+        state->masks.on_evict = [](const std::string&, MaskTexture& mask) {
+            if (mask.texture) SDL_DestroyTexture(mask.texture);
+        };
+        state->images.on_evict = [state](const std::string& key, ImageTexture& image) {
+            if (image.texture) SDL_DestroyTexture(image.texture);
+            const auto found = state->address_keys.find(AddressOfKey(key));
+            if (found == state->address_keys.end()) return;
+            auto& keys = found->second;
+            keys.erase(std::remove(keys.begin(), keys.end(), key), keys.end());
+            if (keys.empty()) state->address_keys.erase(found);
+        };
+        return state;
+    }();
+    return *gpu;
+}
+
+// A new picture costs a resize on the CPU: a screen full of covers is spread
+// over a few frames rather than stalling one.
+constexpr int kUploadsPerFrame = 3;
 
 SDL_Color GpuColor(std::uint32_t argb, float opacity)
 {
@@ -869,11 +947,19 @@ SDL_Texture* PixelsTexture(SDL_Renderer* renderer, const std::uint32_t* pixels, 
     return texture;
 }
 
-// A white quarter disc with its coverage in the alpha, for rounded corners.
-SDL_Texture* CornerTexture(SDL_Renderer* renderer, int radius)
+// A Canvas drawn white on black, as a white texture whose alpha is the coverage.
+SDL_Texture* MaskOf(SDL_Renderer* renderer, const Canvas& canvas)
 {
-    static std::unordered_map<int, SDL_Texture*> cache;
-    if (const auto found = cache.find(radius); found != cache.end()) return found->second;
+    std::vector<std::uint32_t> pixels(canvas.Pixels(),
+                                      canvas.Pixels() + static_cast<std::size_t>(canvas.Width()) * canvas.Height());
+    for (auto& pixel : pixels) pixel = ((pixel & 0xff) << 24) | 0xffffffu;
+    return PixelsTexture(renderer, pixels.data(), canvas.Width(), canvas.Height());
+}
+
+// A white quarter disc with its coverage in the alpha, for rounded corners.
+SDL_Texture* CornerTexture(Gpu& gpu, SDL_Renderer* renderer, int radius)
+{
+    if (const auto found = gpu.corners.find(radius); found != gpu.corners.end()) return found->second;
     std::vector<std::uint32_t> pixels(static_cast<std::size_t>(radius) * radius);
     const float r = static_cast<float>(radius);
     for (int y = 0; y < radius; ++y)
@@ -884,113 +970,32 @@ SDL_Texture* CornerTexture(SDL_Renderer* renderer, int radius)
                 (static_cast<std::uint32_t>(static_cast<int>(coverage * 255 + 0.5f)) << 24) | 0xffffffu;
         }
     SDL_Texture* texture = PixelsTexture(renderer, pixels.data(), radius, radius);
-    cache[radius] = texture;
+    // A handful of radii in practice; a stray animation cannot make it grow.
+    if (gpu.corners.size() >= 64)
+    {
+        for (auto& [_, old] : gpu.corners)
+            if (old) SDL_DestroyTexture(old);
+        gpu.corners.clear();
+    }
+    gpu.corners[radius] = texture;
     return texture;
 }
 
-SDL_Texture* GlyphTexture(SDL_Renderer* renderer, std::uint64_t key, const std::uint8_t* alpha, int width, int height)
+SDL_Texture* GlyphTexture(Gpu& gpu, SDL_Renderer* renderer, const Fonts::PlacedGlyph& glyph)
 {
-    static std::unordered_map<std::uint64_t, SDL_Texture*> cache;
-    if (const auto found = cache.find(key); found != cache.end()) return found->second;
-    std::vector<std::uint32_t> pixels(static_cast<std::size_t>(width) * height);
+    const std::string key = std::to_string(glyph.key);
+    if (SDL_Texture** found = gpu.glyphs.Find(key)) return *found;
+    std::vector<std::uint32_t> pixels(static_cast<std::size_t>(glyph.width) * glyph.height);
     for (std::size_t i = 0; i < pixels.size(); ++i)
-        pixels[i] = (static_cast<std::uint32_t>(alpha[i]) << 24) | 0xffffffu;
-    SDL_Texture* texture = PixelsTexture(renderer, pixels.data(), width, height);
-    cache[key] = texture;
+        pixels[i] = (static_cast<std::uint32_t>(glyph.alpha[i]) << 24) | 0xffffffu;
+    SDL_Texture* texture = PixelsTexture(renderer, pixels.data(), glyph.width, glyph.height);
+    if (texture) gpu.glyphs.Put(key, texture, pixels.size() * 4, false);
     return texture;
 }
 
-// The image textures are the only large ones: a cover is about a megabyte, a
-// full-screen backdrop several. They are cached by address and size, but the
-// library asks for new sizes as a tile animates and for a new backdrop each
-// time the selection moves, so the cache must not grow without a bound. It is
-// trimmed to a byte budget at the start of a frame, least recently used first,
-// when no draw of the previous frame still refers to the textures.
-struct CachedImage
+SDL_Texture* ShadeTexture(Gpu& gpu, SDL_Renderer* renderer, int height)
 {
-    SDL_Texture* texture = nullptr;
-    std::size_t bytes = 0;
-    std::uint64_t used = 0;
-};
-std::unordered_map<std::string, CachedImage> g_image_textures;
-std::size_t g_image_bytes = 0;
-std::uint64_t g_frame = 0;
-// Which cached textures belong to an address. As long as one is cached, the
-// address can be answered to the host even when its decoded picture has been
-// released, so the picture does not have to be kept for the whole session.
-std::unordered_map<std::string, std::vector<std::string>> g_address_textures;
-// About three screens of art: the six visible covers and the two backdrops of a
-// cross-fade fit well inside it.
-constexpr std::size_t kMaximumImageBytes = 32 * 1024 * 1024;
-
-std::string AddressOfKey(const std::string& key)
-{
-    const auto at = key.rfind('@');
-    return at == std::string::npos ? key : key.substr(0, at);
-}
-
-void ForgetImageTexture(const std::string& key)
-{
-    const auto found = g_address_textures.find(AddressOfKey(key));
-    if (found == g_address_textures.end()) return;
-    auto& keys = found->second;
-    keys.erase(std::remove(keys.begin(), keys.end(), key), keys.end());
-    if (keys.empty()) g_address_textures.erase(found);
-}
-
-void TrimImageTextures()
-{
-    while (g_image_bytes > kMaximumImageBytes && !g_image_textures.empty())
-    {
-        auto oldest = g_image_textures.begin();
-        for (auto it = g_image_textures.begin(); it != g_image_textures.end(); ++it)
-            if (it->second.used < oldest->second.used) oldest = it;
-        g_image_bytes -= oldest->second.bytes;
-        if (oldest->second.texture) SDL_DestroyTexture(oldest->second.texture);
-        ForgetImageTexture(oldest->first);
-        g_image_textures.erase(oldest);
-    }
-}
-
-// The texture already uploaded for this key, or null. Marking the hit keeps the
-// entry from being the first one trimmed.
-SDL_Texture* CachedImageTexture(const std::string& key)
-{
-    const auto found = g_image_textures.find(key);
-    if (found == g_image_textures.end()) return nullptr;
-    found->second.used = g_frame;
-    return found->second.texture;
-}
-
-SDL_Texture* ImageTexture(SDL_Renderer* renderer, const std::string& key, const Bitmap& picture, float radius)
-{
-    if (SDL_Texture* texture = CachedImageTexture(key)) return texture;
-    std::vector<std::uint32_t> pixels = picture.pixels;
-    if (radius > 0)
-    {
-        const float half_w = picture.width / 2.0f, half_h = picture.height / 2.0f;
-        for (int y = 0; y < picture.height; ++y)
-            for (int x = 0; x < picture.width; ++x)
-            {
-                const float coverage = Coverage(x + 0.5f, y + 0.5f, half_w, half_h, half_w, half_h, radius);
-                auto& pixel = pixels[static_cast<std::size_t>(y) * picture.width + x];
-                const int alpha = static_cast<int>(((pixel >> 24) & 255) * std::clamp(coverage, 0.0f, 1.0f) + 0.5f);
-                pixel = (pixel & 0xffffffu) | (static_cast<std::uint32_t>(alpha) << 24);
-            }
-    }
-    SDL_Texture* texture = PixelsTexture(renderer, pixels.data(), picture.width, picture.height);
-    if (!texture) return nullptr;
-    const std::size_t bytes = pixels.size() * sizeof(std::uint32_t);
-    g_image_textures[key] = CachedImage {texture, bytes, g_frame};
-    g_image_bytes += bytes;
-    g_address_textures[AddressOfKey(key)].push_back(key);
-    return texture;
-}
-
-SDL_Texture* ShadeTexture(SDL_Renderer* renderer, int height)
-{
-    static std::unordered_map<int, SDL_Texture*> cache;
-    if (const auto found = cache.find(height); found != cache.end()) return found->second;
+    if (const auto found = gpu.shades.find(height); found != gpu.shades.end()) return found->second;
     const auto& stops = ShadeStops();
     std::vector<std::uint32_t> pixels(static_cast<std::size_t>(std::max(1, height)));
     for (int y = 0; y < height; ++y)
@@ -1008,11 +1013,17 @@ SDL_Texture* ShadeTexture(SDL_Renderer* renderer, int height)
         SDL_SetTextureBlendMode(texture, SDL_BLENDMODE_BLEND);
         SDL_SetTextureScaleMode(texture, SDL_ScaleModeLinear);
     }
-    cache[height] = texture;
+    if (gpu.shades.size() >= 16)
+    {
+        for (auto& [_, old] : gpu.shades)
+            if (old) SDL_DestroyTexture(old);
+        gpu.shades.clear();
+    }
+    gpu.shades[height] = texture;
     return texture;
 }
 
-void GpuFill(SDL_Renderer* renderer, lunanx::ui::Box box, SDL_Color color)
+void GpuFill(SDL_Renderer* renderer, Box box, SDL_Color color)
 {
     SDL_SetRenderDrawColor(renderer, color.r, color.g, color.b, color.a);
     const SDL_Rect rect {static_cast<int>(std::lround(box.x)), static_cast<int>(std::lround(box.y)),
@@ -1020,12 +1031,13 @@ void GpuFill(SDL_Renderer* renderer, lunanx::ui::Box box, SDL_Color color)
     if (rect.w > 0 && rect.h > 0) SDL_RenderFillRect(renderer, &rect);
 }
 
-void GpuFillRoundRect(SDL_Renderer* renderer, lunanx::ui::Box box, float radius, SDL_Color color)
+void GpuFillRoundRect(Gpu& gpu, SDL_Renderer* renderer, Box box, float radius, SDL_Color color)
 {
+    if (color.a == 0) return;
     const int x = static_cast<int>(std::lround(box.x)), y = static_cast<int>(std::lround(box.y));
     const int w = static_cast<int>(std::lround(box.w)), h = static_cast<int>(std::lround(box.h));
     if (w <= 0 || h <= 0) return;
-    const int corner = static_cast<int>(std::lround(std::clamp(radius, 0.0f, std::min(w, h) / 2.0f)));
+    const int corner = std::min(static_cast<int>(std::lround(std::max(radius, 0.0f))), std::min(w, h) / 2);
     if (corner <= 0)
     {
         GpuFill(renderer, box, color);
@@ -1035,14 +1047,17 @@ void GpuFillRoundRect(SDL_Renderer* renderer, lunanx::ui::Box box, float radius,
     const SDL_Rect centre {x + corner, y, w - 2 * corner, h};
     const SDL_Rect left {x, y + corner, corner, h - 2 * corner};
     const SDL_Rect right {x + w - corner, y + corner, corner, h - 2 * corner};
-    SDL_RenderFillRect(renderer, &centre);
+    if (centre.w > 0) SDL_RenderFillRect(renderer, &centre);
     if (left.h > 0) SDL_RenderFillRect(renderer, &left);
     if (right.h > 0) SDL_RenderFillRect(renderer, &right);
-    SDL_Texture* texture = CornerTexture(renderer, corner);
+    SDL_Texture* texture = CornerTexture(gpu, renderer, corner);
     if (!texture)
     {
-        const SDL_Rect full {x, y, w, h};
-        SDL_RenderFillRect(renderer, &full);
+        const SDL_Rect corners[4] = {{x, y, corner, corner},
+                                     {x + w - corner, y, corner, corner},
+                                     {x, y + h - corner, corner, corner},
+                                     {x + w - corner, y + h - corner, corner, corner}};
+        SDL_RenderFillRects(renderer, corners, 4);
         return;
     }
     SDL_SetTextureColorMod(texture, color.r, color.g, color.b);
@@ -1057,104 +1072,423 @@ void GpuFillRoundRect(SDL_Renderer* renderer, lunanx::ui::Box box, float radius,
     for (int i = 0; i < 4; ++i) SDL_RenderCopyEx(renderer, texture, &source, &corners[i], 0, nullptr, flips[i]);
 }
 
-// A thick polyline (x,y pairs) with round caps, as one geometry call. Used for
-// rounded-rect strokes and the icons.
-void GpuPolyline(SDL_Renderer* renderer, const std::vector<float>& points, float width, SDL_Color color)
+// Triangles with a colour per corner. The shapes below have a solid core and
+// a one-pixel rim that fades out, so that their edges are as smooth as the
+// rasteriser's.
+struct Mesh
 {
-    if (points.size() < 4 || width <= 0 || color.a == 0) return;
-    auto geometry = RenderGeometry();
-    if (!geometry) return;
     std::vector<SDL_Vertex> vertices;
     std::vector<int> indices;
-    vertices.reserve(points.size() * 8);
-    indices.reserve(points.size() * 12);
-    const float half = std::max(0.5f, width / 2);
-    const int cap_segments = 10;
-    const auto push = [&](float x, float y) {
+
+    int Add(float x, float y, SDL_Color color)
+    {
         SDL_Vertex vertex {};
         vertex.position = {x, y};
         vertex.color = color;
-        vertex.tex_coord = {0, 0};
         vertices.push_back(vertex);
         return static_cast<int>(vertices.size()) - 1;
-    };
-    for (std::size_t i = 0; i + 3 < points.size(); i += 2)
+    }
+    void Quad(int a, int b, int c, int d) { indices.insert(indices.end(), {a, b, c, a, c, d}); }
+    void Draw(SDL_Renderer* renderer)
     {
-        const float x1 = points[i], y1 = points[i + 1], x2 = points[i + 2], y2 = points[i + 3];
-        const float dx = x2 - x1, dy = y2 - y1;
-        const float length = std::hypot(dx, dy);
-        if (length < 0.01f)
+        if (indices.empty()) return;
+        if (auto geometry = RenderGeometry())
+            geometry(renderer, nullptr, vertices.data(), static_cast<int>(vertices.size()), indices.data(),
+                     static_cast<int>(indices.size()));
+    }
+};
+
+SDL_Color Faded(SDL_Color color) { return {color.r, color.g, color.b, 0}; }
+
+// A disc: solid to `core`, fading out to `rim`.
+void MeshDisc(Mesh& mesh, float cx, float cy, float core, float rim, SDL_Color color)
+{
+    const int steps = std::clamp(static_cast<int>(rim * 3), 8, 24);
+    const int centre = mesh.Add(cx, cy, color);
+    int first_inner = -1, first_outer = -1, inner = -1, outer = -1;
+    for (int k = 0; k < steps; ++k)
+    {
+        const float angle = static_cast<float>(k) / steps * 6.28318530718f;
+        const float c = std::cos(angle), s = std::sin(angle);
+        const int next_inner = mesh.Add(cx + c * core, cy + s * core, color);
+        const int next_outer = mesh.Add(cx + c * rim, cy + s * rim, Faded(color));
+        if (inner >= 0)
         {
-            const int centre = push(x1, y1), vertex = push(x1 + half, y1);
-            (void)centre;
-            (void)vertex;
-            continue;
+            mesh.indices.insert(mesh.indices.end(), {centre, inner, next_inner});
+            mesh.Quad(inner, outer, next_outer, next_inner);
         }
-        const float nx = -dy / length * half, ny = dx / length * half;
-        const int a = push(x1 + nx, y1 + ny), b = push(x2 + nx, y2 + ny);
-        const int c = push(x2 - nx, y2 - ny), d = push(x1 - nx, y1 - ny);
-        indices.insert(indices.end(), {a, b, c, a, c, d});
-        const float ends[2][2] = {{x1, y1}, {x2, y2}};
-        for (const auto& end : ends)
+        else
         {
-            const int centre = push(end[0], end[1]);
-            int previous = -1;
-            for (int k = 0; k <= cap_segments; ++k)
+            first_inner = next_inner;
+            first_outer = next_outer;
+        }
+        inner = next_inner;
+        outer = next_outer;
+    }
+    mesh.indices.insert(mesh.indices.end(), {centre, inner, first_inner});
+    mesh.Quad(inner, outer, first_outer, first_inner);
+}
+
+// A line `width` wide with round ends, as Canvas::Line draws it.
+void MeshLine(Mesh& mesh, float x1, float y1, float x2, float y2, float width, SDL_Color color)
+{
+    if (width < 1) color.a = static_cast<Uint8>(color.a * std::max(0.0f, width));
+    const float half = std::max(width, 1.0f) / 2;
+    const float core = half - 0.5f, rim = half + 0.5f;
+    const float dx = x2 - x1, dy = y2 - y1, length = std::hypot(dx, dy);
+    if (length > 0.01f)
+    {
+        const float nx = -dy / length, ny = dx / length;
+        const SDL_Color faded = Faded(color);
+        const int a0 = mesh.Add(x1 + nx * rim, y1 + ny * rim, faded), b0 = mesh.Add(x2 + nx * rim, y2 + ny * rim, faded);
+        const int a1 = mesh.Add(x1 + nx * core, y1 + ny * core, color), b1 = mesh.Add(x2 + nx * core, y2 + ny * core, color);
+        const int a2 = mesh.Add(x1 - nx * core, y1 - ny * core, color), b2 = mesh.Add(x2 - nx * core, y2 - ny * core, color);
+        const int a3 = mesh.Add(x1 - nx * rim, y1 - ny * rim, faded), b3 = mesh.Add(x2 - nx * rim, y2 - ny * rim, faded);
+        mesh.Quad(a0, b0, b1, a1);
+        mesh.Quad(a1, b1, b2, a2);
+        mesh.Quad(a2, b2, b3, a3);
+    }
+    MeshDisc(mesh, x1, y1, core, rim, color);
+    if (length > 0.01f) MeshDisc(mesh, x2, y2, core, rim, color);
+}
+
+// The outline of a rounded rectangle, clockwise on the screen, without
+// repeated points.
+std::vector<Point> RoundedOutline(Box box, float radius)
+{
+    radius = std::clamp(radius, 0.0f, std::min(box.w, box.h) / 2);
+    const float left = box.x, top = box.y, right = box.x + box.w, bottom = box.y + box.h;
+    if (radius < 0.5f) return {{left, top}, {right, top}, {right, bottom}, {left, bottom}};
+    std::vector<Point> points;
+    const float pi = 3.14159265358979f;
+    const int steps = std::clamp(static_cast<int>(radius / 2), 3, 16);
+    const auto add = [&](Point point) {
+        if (points.empty() || std::abs(points.back().x - point.x) + std::abs(points.back().y - point.y) > 0.01f)
+            points.push_back(point);
+    };
+    const auto arc = [&](float cx, float cy, float from) {
+        for (int i = 0; i <= steps; ++i)
+        {
+            const float angle = from + pi / 2 * static_cast<float>(i) / steps;
+            add({cx + std::cos(angle) * radius, cy + std::sin(angle) * radius});
+        }
+    };
+    arc(right - radius, top + radius, -pi / 2);
+    arc(right - radius, bottom - radius, 0);
+    arc(left + radius, bottom - radius, pi / 2);
+    arc(left + radius, top + radius, pi);
+    if (points.size() > 1 && std::abs(points.back().x - points.front().x) + std::abs(points.back().y - points.front().y) <= 0.01f)
+        points.pop_back();
+    return points;
+}
+
+// The edge inside a rounded rectangle, `width` wide, as Canvas::StrokeRoundRect.
+void GpuStrokeRoundRect(SDL_Renderer* renderer, Box box, float radius, float width, SDL_Color color)
+{
+    if (color.a == 0 || width <= 0 || box.w <= 0 || box.h <= 0) return;
+    const auto outline = RoundedOutline(box, radius);
+    const std::size_t count = outline.size();
+    if (count < 3) return;
+    if (width < 1) color.a = static_cast<Uint8>(color.a * width);
+    width = std::min(std::max(width, 1.0f), std::min(box.w, box.h) / 2);
+    // From the edge outwards: faded half a pixel out, solid half a pixel in,
+    // solid until the stroke's width, faded half a pixel further.
+    const float offsets[4] = {0.5f, -0.5f, -(width - 0.5f), -(width + 0.5f)};
+    const SDL_Color colors[4] = {Faded(color), color, color, Faded(color)};
+    Mesh mesh;
+    mesh.vertices.reserve(count * 4);
+    mesh.indices.reserve(count * 18);
+    for (std::size_t i = 0; i < count; ++i)
+    {
+        const Point& previous = outline[(i + count - 1) % count];
+        const Point& point = outline[i];
+        const Point& next = outline[(i + 1) % count];
+        // The outward normals of both edges, and their mitre.
+        const auto normal = [](Point from, Point to) {
+            const float dx = to.x - from.x, dy = to.y - from.y, length = std::max(1e-4f, std::hypot(dx, dy));
+            return Point {dy / length, -dx / length};
+        };
+        const Point a = normal(previous, point), b = normal(point, next);
+        Point mitre {a.x + b.x, a.y + b.y};
+        const float length = std::hypot(mitre.x, mitre.y);
+        if (length < 1e-4f) mitre = b;
+        else mitre = {mitre.x / length, mitre.y / length};
+        const float scale = 1 / std::max(0.5f, mitre.x * b.x + mitre.y * b.y);
+        for (int ring = 0; ring < 4; ++ring)
+            mesh.Add(point.x + mitre.x * offsets[ring] * scale, point.y + mitre.y * offsets[ring] * scale, colors[ring]);
+    }
+    for (std::size_t i = 0; i < count; ++i)
+    {
+        const int here = static_cast<int>(i * 4), there = static_cast<int>(((i + 1) % count) * 4);
+        for (int ring = 0; ring < 3; ++ring) mesh.Quad(here + ring, there + ring, there + ring + 1, here + ring + 1);
+    }
+    mesh.Draw(renderer);
+}
+
+// The fill or the edge of a path, as the rasteriser draws it, cached as a
+// mask by its shape: the keyboard draws the same few shapes every frame.
+// Returns the texture and where its top left goes.
+SDL_Texture* PathMask(Gpu& gpu, SDL_Renderer* renderer, const Paint& paint, bool edge, int& left, int& top,
+                      int& width, int& height)
+{
+    float min_x = paint.points[0].x, max_x = min_x, min_y = paint.points[0].y, max_y = min_y;
+    for (const auto& point : paint.points)
+    {
+        min_x = std::min(min_x, point.x);
+        max_x = std::max(max_x, point.x);
+        min_y = std::min(min_y, point.y);
+        max_y = std::max(max_y, point.y);
+    }
+    const float margin = edge ? paint.stroke / 2 + 2 : 1;
+    left = static_cast<int>(std::floor(min_x - margin));
+    top = static_cast<int>(std::floor(min_y - margin));
+    width = static_cast<int>(std::ceil(max_x + margin)) - left;
+    height = static_cast<int>(std::ceil(max_y + margin)) - top;
+    if (width <= 0 || height <= 0 || width > 2048 || height > 2048) return nullptr;
+    // The shape relative to its pixel origin, so that it is found again where
+    // it is drawn elsewhere.
+    std::ostringstream key;
+    key << (edge ? 'e' : 'f') << (paint.closed ? 'c' : 'o') << std::lround(paint.stroke * 16) << ':' << width << 'x'
+        << height;
+    for (const auto& point : paint.points)
+        key << ' ' << std::lround((point.x - left) * 16) << ',' << std::lround((point.y - top) * 16);
+    if (MaskTexture* found = gpu.masks.Find(key.str())) return found->texture;
+    Canvas canvas(width, height);
+    canvas.Clear(0xff000000);
+    const std::size_t count = paint.points.size();
+    if (edge)
+    {
+        for (std::size_t i = 0; i + 1 < count + (paint.closed && count > 2 ? 1 : 0); ++i)
+        {
+            const auto& from = paint.points[i];
+            const auto& to = paint.points[(i + 1) % count];
+            canvas.Line(from.x - left, from.y - top, to.x - left, to.y - top, paint.stroke, 0xffffffff);
+        }
+    }
+    else
+    {
+        std::vector<float> corners;
+        corners.reserve(count * 2);
+        for (const auto& point : paint.points)
+        {
+            corners.push_back(point.x - left);
+            corners.push_back(point.y - top);
+        }
+        canvas.FillPolygon(corners, 0xffffffff);
+    }
+    SDL_Texture* texture = MaskOf(renderer, canvas);
+    if (texture)
+        gpu.masks.Put(key.str(), MaskTexture {texture, width, height},
+                      static_cast<std::size_t>(width) * height * 4, false);
+    return texture;
+}
+
+void GpuPath(Gpu& gpu, SDL_Renderer* renderer, const Paint& paint)
+{
+    const std::size_t count = paint.points.size();
+    if (count < 2) return;
+    const auto draw = [&](bool edge, std::uint32_t argb) {
+        int left = 0, top = 0, width = 0, height = 0;
+        SDL_Texture* texture = PathMask(gpu, renderer, paint, edge, left, top, width, height);
+        if (!texture) return;
+        const SDL_Color color = GpuColor(argb, paint.opacity);
+        SDL_SetTextureColorMod(texture, color.r, color.g, color.b);
+        SDL_SetTextureAlphaMod(texture, color.a);
+        const SDL_Rect target {left, top, width, height};
+        SDL_RenderCopy(renderer, texture, nullptr, &target);
+    };
+    if (paint.closed && count >= 3 && (paint.color >> 24) != 0) draw(false, paint.color);
+    if (paint.stroke > 0 && (paint.stroke_color >> 24) != 0) draw(true, paint.stroke_color);
+}
+
+// The cached texture of the address drawn the largest, or null.
+const ImageTexture* LargestTexture(Gpu& gpu, const std::string& address)
+{
+    const auto found = gpu.address_keys.find(address);
+    if (found == gpu.address_keys.end()) return nullptr;
+    const ImageTexture* best = nullptr;
+    for (const auto& key : found->second)
+    {
+        const ImageTexture* entry = gpu.images.Peek(key);
+        if (entry && entry->texture && (!best || entry->full_w * entry->full_h > best->full_w * best->full_h))
+            best = entry;
+    }
+    return best;
+}
+
+void GpuImage(Gpu& gpu, SDL_Renderer* renderer, const Paint& paint,
+              const std::function<const Bitmap*(const std::string&, int, int)>& image)
+{
+    const auto& box = paint.box;
+    if (box.w <= 0 || box.h <= 0 || paint.opacity <= 0) return;
+    // The picture as decoded, for its proportions; once it has been released,
+    // those of a texture still cached.
+    const Bitmap* picture = image(paint.text, 0, 0);
+    const bool decoded = picture && picture->width > 0 && picture->height > 0;
+    const ImageTexture* standin = LargestTexture(gpu, paint.text);
+    float iw = 0, ih = 0;
+    if (decoded)
+    {
+        iw = static_cast<float>(picture->width);
+        ih = static_cast<float>(picture->height);
+    }
+    else if (standin)
+    {
+        iw = static_cast<float>(standin->full_w);
+        ih = static_cast<float>(standin->full_h);
+    }
+    else return;
+    const float scale = paint.fit ? std::min(box.w / iw, box.h / ih) : std::max(box.w / iw, box.h / ih);
+    const int shown_w = std::max(1, static_cast<int>(std::lround(iw * scale)));
+    const int shown_h = std::max(1, static_cast<int>(std::lround(ih * scale)));
+    // Only what the box shows is kept, with the box's corners rounded in it.
+    const int crop_w = std::clamp(static_cast<int>(std::lround(box.w)), 1, shown_w);
+    const int crop_h = std::clamp(static_cast<int>(std::lround(box.h)), 1, shown_h);
+    const int crop_x = (shown_w - crop_w) / 2, crop_y = (shown_h - crop_h) / 2;
+    const int radius = static_cast<int>(std::lround(std::max(0.0f, paint.radius)));
+    const std::string key = paint.text + "@" + std::to_string(shown_w) + "x" + std::to_string(shown_h) + "/" +
+                            std::to_string(crop_w) + "x" + std::to_string(crop_h) + "r" + std::to_string(radius);
+    const ImageTexture* texture = gpu.images.Find(key);
+    if (!texture && decoded)
+    {
+        if (gpu.uploads >= kUploadsPerFrame)
+            gpu.pending = true;
+        else
+        {
+            // Resized only now, when the texture is first needed, and the
+            // resized pixels go once uploaded: the texture keeps the picture.
+            Bitmap resized;
+            const Bitmap* sized = picture;
+            if (shown_w != picture->width || shown_h != picture->height)
             {
-                const float angle = static_cast<float>(k) / cap_segments * 6.28318530718f;
-                const int rim = push(end[0] + std::cos(angle) * half, end[1] + std::sin(angle) * half);
-                if (previous >= 0) indices.insert(indices.end(), {centre, previous, rim});
-                previous = rim;
+                resized = Resize(*picture, shown_w, shown_h);
+                sized = &resized;
+            }
+            std::vector<std::uint32_t> pixels(static_cast<std::size_t>(crop_w) * crop_h);
+            const float inset_x = (box.w - crop_w) / 2, inset_y = (box.h - crop_h) / 2;
+            for (int y = 0; y < crop_h; ++y)
+                for (int x = 0; x < crop_w; ++x)
+                {
+                    std::uint32_t pixel = sized->pixels[static_cast<std::size_t>(y + crop_y) * sized->width + x + crop_x];
+                    if (radius > 0)
+                    {
+                        const float coverage = Coverage(inset_x + x + 0.5f, inset_y + y + 0.5f, box.w / 2, box.h / 2,
+                                                        box.w / 2, box.h / 2, static_cast<float>(radius));
+                        const int alpha = static_cast<int>(((pixel >> 24) & 255) * coverage + 0.5f);
+                        pixel = (pixel & 0xffffffu) | (static_cast<std::uint32_t>(alpha) << 24);
+                    }
+                    pixels[static_cast<std::size_t>(y) * crop_w + x] = pixel;
+                }
+            if (SDL_Texture* uploaded = PixelsTexture(renderer, pixels.data(), crop_w, crop_h))
+            {
+                SDL_SetTextureScaleMode(uploaded, SDL_ScaleModeLinear);
+                texture = &gpu.images.Put(
+                    key, ImageTexture {uploaded, shown_w, shown_h, crop_x, crop_y, crop_w, crop_h},
+                    pixels.size() * 4, false);
+                gpu.address_keys[paint.text].push_back(key);
+                ++gpu.uploads;
+                standin = nullptr;
             }
         }
     }
-    if (!indices.empty())
-        geometry(renderer, nullptr, vertices.data(), static_cast<int>(vertices.size()), indices.data(),
-                 static_cast<int>(indices.size()));
+    const Uint8 alpha = static_cast<Uint8>(std::lround(std::clamp(paint.opacity, 0.0f, 1.0f) * 255));
+    if (texture)
+    {
+        const SDL_Rect target {static_cast<int>(std::lround(box.x + (box.w - crop_w) / 2)),
+                               static_cast<int>(std::lround(box.y + (box.h - crop_h) / 2)), crop_w, crop_h};
+        SDL_SetTextureColorMod(texture->texture, 255, 255, 255);
+        SDL_SetTextureAlphaMod(texture->texture, alpha);
+        SDL_RenderCopy(renderer, texture->texture, nullptr, &target);
+        return;
+    }
+    if (!standin) return;
+    // No texture at this size yet: another one of the picture, scaled, until
+    // there is. When it is much smaller than needed and the decoded picture
+    // is gone, asking for the size lets the host fetch the picture again.
+    if (!decoded && standin->full_w < shown_w * 4 / 5) image(paint.text, shown_w, shown_h);
+    const float ratio = static_cast<float>(shown_w) / static_cast<float>(standin->full_w);
+    const float origin_x = box.x + (box.w - shown_w) / 2, origin_y = box.y + (box.h - shown_h) / 2;
+    const SDL_Rect target {static_cast<int>(std::lround(origin_x + standin->crop_x * ratio)),
+                           static_cast<int>(std::lround(origin_y + standin->crop_y * ratio)),
+                           std::max(1, static_cast<int>(std::lround(standin->crop_w * ratio))),
+                           std::max(1, static_cast<int>(std::lround(standin->crop_h * ratio)))};
+    const SDL_Rect clip {static_cast<int>(std::floor(box.x)), static_cast<int>(std::floor(box.y)),
+                         static_cast<int>(std::ceil(box.w)), static_cast<int>(std::ceil(box.h))};
+    SDL_RenderSetClipRect(renderer, &clip);
+    SDL_SetTextureColorMod(standin->texture, 255, 255, 255);
+    SDL_SetTextureAlphaMod(standin->texture, alpha);
+    SDL_RenderCopy(renderer, standin->texture, nullptr, &target);
+    SDL_RenderSetClipRect(renderer, nullptr);
 }
 
-std::vector<float> RoundedOutline(float x, float y, float w, float h, float radius)
+// The starfield of the whole drawing, shown only inside the box.
+void GpuSpace(Gpu& gpu, SDL_Renderer* renderer, Box box, int width, int height)
 {
-    radius = std::clamp(radius, 0.0f, std::min(w, h) / 2.0f);
-    std::vector<float> points;
-    const int steps = std::max(4, static_cast<int>(radius));
-    const auto arc = [&](float cx, float cy, float from, float to) {
-        for (int i = 0; i <= steps; ++i)
-        {
-            const float angle = from + (to - from) * static_cast<float>(i) / steps;
-            points.push_back(cx + std::cos(angle) * radius);
-            points.push_back(cy + std::sin(angle) * radius);
-        }
-    };
-    const float pi = 3.14159265358979f;
-    points.push_back(x + radius);
-    points.push_back(y);
-    arc(x + w - radius, y + radius, -pi / 2, 0);            // top-right
-    points.push_back(x + w);
-    points.push_back(y + h - radius);
-    arc(x + w - radius, y + h - radius, 0, pi / 2);         // bottom-right
-    points.push_back(x + radius);
-    points.push_back(y + h);
-    arc(x + radius, y + h - radius, pi / 2, pi);            // bottom-left
-    points.push_back(x);
-    points.push_back(y + radius);
-    arc(x + radius, y + radius, pi, 3 * pi / 2);            // top-left
-    points.push_back(x + radius);
-    points.push_back(y);
-    return points;
+    if (width <= 0 || height <= 0) return;
+    if (!gpu.space || gpu.space_w != width || gpu.space_h != height)
+    {
+        if (gpu.space) SDL_DestroyTexture(gpu.space);
+        Canvas canvas(width, height);
+        canvas.Clear(lunanx::ui::kSpaceSky);
+        for (const auto& star : lunanx::ui::SpaceStars(static_cast<float>(width), static_cast<float>(height)))
+            canvas.FillRoundRect({star.x - star.radius, star.y - star.radius, 2 * star.radius, 2 * star.radius},
+                                 star.radius, star.color);
+        gpu.space = PixelsTexture(renderer, canvas.Pixels(), width, height);
+        gpu.space_w = width;
+        gpu.space_h = height;
+    }
+    if (!gpu.space) return;
+    const int left = std::clamp(static_cast<int>(std::lround(box.x)), 0, width);
+    const int top = std::clamp(static_cast<int>(std::lround(box.y)), 0, height);
+    const int right = std::clamp(static_cast<int>(std::lround(box.x + box.w)), 0, width);
+    const int bottom = std::clamp(static_cast<int>(std::lround(box.y + box.h)), 0, height);
+    if (right <= left || bottom <= top) return;
+    const SDL_Rect area {left, top, right - left, bottom - top};
+    SDL_RenderCopy(renderer, gpu.space, &area, &area);
+}
+
+// The sign-in screen's violet backdrop, rasterised once for its size.
+void GpuBackdrop(Gpu& gpu, SDL_Renderer* renderer, Box box)
+{
+    const int width = static_cast<int>(std::lround(box.w)), height = static_cast<int>(std::lround(box.h));
+    if (width <= 0 || height <= 0 || width > 8192 || height > 8192) return;
+    if (!gpu.backdrop || gpu.backdrop_w != width || gpu.backdrop_h != height)
+    {
+        if (gpu.backdrop) SDL_DestroyTexture(gpu.backdrop);
+        Canvas canvas(width, height);
+        canvas.Backdrop({0, 0, static_cast<float>(width), static_cast<float>(height)});
+        gpu.backdrop = PixelsTexture(renderer, canvas.Pixels(), width, height);
+        gpu.backdrop_w = width;
+        gpu.backdrop_h = height;
+    }
+    if (!gpu.backdrop) return;
+    const SDL_Rect target {static_cast<int>(std::lround(box.x)), static_cast<int>(std::lround(box.y)), width, height};
+    SDL_RenderCopy(renderer, gpu.backdrop, nullptr, &target);
 }
 } // namespace
+
+bool GpuAvailable()
+{
+    return RenderGeometry() != nullptr;
+}
 
 bool RenderGpu(SDL_Renderer* renderer, Fonts& fonts, const std::vector<Paint>& paints,
                const std::function<const Bitmap*(const std::string&, int, int)>& image, int width, int height)
 {
     if (!renderer || !RenderGeometry()) return false;
-    // A new frame: the least recently used image textures can go now, before
+    Gpu& gpu = State();
+    if (gpu.renderer != renderer)
+    {
+        ReleaseGpu();
+        gpu.renderer = renderer;
+    }
+    // A new frame: the least recently used textures can go now, before
     // anything of this frame refers to them.
-    ++g_frame;
-    TrimImageTextures();
-    const auto& stops = ShadeStops();
-    (void)stops;
+    gpu.images.Trim();
+    gpu.glyphs.Trim();
+    gpu.masks.Trim();
+    gpu.uploads = 0;
+    gpu.pending = false;
     SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
     SDL_RenderSetClipRect(renderer, nullptr);
     for (const auto& paint : paints)
@@ -1163,17 +1497,10 @@ bool RenderGpu(SDL_Renderer* renderer, Fonts& fonts, const std::vector<Paint>& p
         switch (paint.kind)
         {
         case Paint::Kind::Rect:
-        {
-            const SDL_Color color = GpuColor(paint.color, paint.opacity);
-            GpuFillRoundRect(renderer, box, paint.radius, color);
+            GpuFillRoundRect(gpu, renderer, box, paint.radius, GpuColor(paint.color, paint.opacity));
             if (paint.stroke > 0)
-            {
-                const SDL_Color stroke = GpuColor(paint.stroke_color, paint.opacity);
-                const auto outline = RoundedOutline(box.x, box.y, box.w, box.h, paint.radius);
-                GpuPolyline(renderer, outline, paint.stroke, stroke);
-            }
+                GpuStrokeRoundRect(renderer, box, paint.radius, paint.stroke, GpuColor(paint.stroke_color, paint.opacity));
             break;
-        }
         case Paint::Kind::Text:
         {
             if (paint.text.empty()) break;
@@ -1184,8 +1511,9 @@ bool RenderGpu(SDL_Renderer* renderer, Fonts& fonts, const std::vector<Paint>& p
             const float total = line_height * static_cast<float>(lines.size());
             float top = paint.middle ? box.y + (box.h - total) / 2 : box.y;
             const SDL_Color color = GpuColor(paint.color, paint.opacity);
-            const SDL_Rect clip {static_cast<int>(box.x) - 2, static_cast<int>(box.y) - 2,
-                                 static_cast<int>(box.w) + 4, static_cast<int>(box.h) + 4};
+            if (color.a == 0) break;
+            const SDL_Rect clip {static_cast<int>(std::floor(box.x)) - 2, static_cast<int>(std::floor(box.y)) - 2,
+                                 static_cast<int>(std::ceil(box.w)) + 4, static_cast<int>(std::ceil(box.h)) + 4};
             SDL_RenderSetClipRect(renderer, &clip);
             for (const auto& line : lines)
             {
@@ -1195,7 +1523,7 @@ bool RenderGpu(SDL_Renderer* renderer, Fonts& fonts, const std::vector<Paint>& p
                                                                          : box.x;
                 for (const auto& glyph : fonts.LayOut(line, x, top, paint.size, paint.font))
                 {
-                    SDL_Texture* texture = GlyphTexture(renderer, glyph.key, glyph.alpha, glyph.width, glyph.height);
+                    SDL_Texture* texture = GlyphTexture(gpu, renderer, glyph);
                     if (!texture) continue;
                     SDL_SetTextureColorMod(texture, color.r, color.g, color.b);
                     SDL_SetTextureAlphaMod(texture, color.a);
@@ -1208,89 +1536,34 @@ bool RenderGpu(SDL_Renderer* renderer, Fonts& fonts, const std::vector<Paint>& p
             break;
         }
         case Paint::Kind::Image:
-        {
-            const Bitmap* picture = image(paint.text, 0, 0);
-            int shown_w = 0, shown_h = 0;
-            SDL_Texture* texture = nullptr;
-            if (picture && picture->width > 0 && picture->height > 0)
-            {
-                const float iw = static_cast<float>(picture->width), ih = static_cast<float>(picture->height);
-                const float scale = paint.fit ? std::min(box.w / iw, box.h / ih) : std::max(box.w / iw, box.h / ih);
-                shown_w = std::max(1, static_cast<int>(std::lround(iw * scale)));
-                shown_h = std::max(1, static_cast<int>(std::lround(ih * scale)));
-                const std::string key = paint.text + "@" + std::to_string(shown_w) + "x" + std::to_string(shown_h) +
-                                        "r" + std::to_string(static_cast<int>(std::lround(paint.radius)));
-                // Resize only when the texture is not cached yet, and let the bitmap
-                // go once it is uploaded: the texture cache above is what keeps it,
-                // so the player's own resized-image cache does not hold a second
-                // copy of every picture. A cached picture is never resized again.
-                texture = CachedImageTexture(key);
-                if (!texture)
-                {
-                    Bitmap resized;
-                    const Bitmap* sized = picture;
-                    if (shown_w != picture->width || shown_h != picture->height)
-                    {
-                        resized = Resize(*picture, shown_w, shown_h);
-                        sized = &resized;
-                    }
-                    texture = ImageTexture(renderer, key, *sized, paint.radius);
-                }
-            }
-            else
-            {
-                // The decoded picture has been released but a texture of it is
-                // still cached: draw the largest one scaled, so the picture is
-                // not fetched again for a size that is already on the GPU.
-                int tex_w = 0, tex_h = 0;
-                texture = AddressTexture(paint.text, &tex_w, &tex_h);
-                if (texture && tex_w > 0 && tex_h > 0)
-                {
-                    const float iw = static_cast<float>(tex_w), ih = static_cast<float>(tex_h);
-                    const float scale = paint.fit ? std::min(box.w / iw, box.h / ih) : std::max(box.w / iw, box.h / ih);
-                    shown_w = std::max(1, static_cast<int>(std::lround(iw * scale)));
-                    shown_h = std::max(1, static_cast<int>(std::lround(ih * scale)));
-                }
-            }
-            if (!texture) break;
-            const int left = static_cast<int>(std::lround(box.x + (box.w - shown_w) / 2));
-            const int top = static_cast<int>(std::lround(box.y + (box.h - shown_h) / 2));
-            const SDL_Rect target {left, top, shown_w, shown_h};
-            SDL_SetTextureColorMod(texture, 255, 255, 255);
-            SDL_SetTextureAlphaMod(texture, static_cast<Uint8>(std::lround(std::clamp(paint.opacity, 0.0f, 1.0f) * 255)));
-            if (!paint.fit)
-            {
-                const SDL_Rect clip {static_cast<int>(box.x), static_cast<int>(box.y), static_cast<int>(box.w),
-                                     static_cast<int>(box.h)};
-                SDL_RenderSetClipRect(renderer, &clip);
-            }
-            SDL_RenderCopy(renderer, texture, nullptr, &target);
-            SDL_RenderSetClipRect(renderer, nullptr);
+            GpuImage(gpu, renderer, paint, image);
             break;
-        }
         case Paint::Kind::Icon:
         {
             const float side = std::min(box.w, box.h), unit = side / 24;
             const float left = box.x + (box.w - side) / 2, top = box.y + (box.h - side) / 2;
             const SDL_Color color = GpuColor(paint.color, paint.opacity);
+            if (color.a == 0) break;
+            Mesh mesh;
             for (const auto& stroke : lunanx::ui::IconStrokes(paint.text))
             {
-                std::vector<float> points;
-                points.reserve(stroke.size() * 2);
-                for (const auto& point : stroke)
-                {
-                    points.push_back(left + point.x * unit);
-                    points.push_back(top + point.y * unit);
-                }
-                GpuPolyline(renderer, points, 1.85f * unit, color);
+                if (stroke.size() == 1)
+                    MeshLine(mesh, left + stroke[0].x * unit, top + stroke[0].y * unit, left + stroke[0].x * unit,
+                             top + stroke[0].y * unit, 1.85f * unit, color);
+                for (std::size_t i = 1; i < stroke.size(); ++i)
+                    MeshLine(mesh, left + stroke[i - 1].x * unit, top + stroke[i - 1].y * unit,
+                             left + stroke[i].x * unit, top + stroke[i].y * unit, 1.85f * unit, color);
             }
+            mesh.Draw(renderer);
             break;
         }
+        case Paint::Kind::Path:
+            GpuPath(gpu, renderer, paint);
+            break;
         case Paint::Kind::Shade:
         {
             const int box_height = std::max(1, static_cast<int>(std::lround(box.h)));
-            SDL_Texture* texture = ShadeTexture(renderer, box_height);
-            if (texture)
+            if (SDL_Texture* texture = ShadeTexture(gpu, renderer, box_height))
             {
                 const SDL_Rect target {static_cast<int>(std::lround(box.x)), static_cast<int>(std::lround(box.y)),
                                        static_cast<int>(std::lround(box.w)), box_height};
@@ -1299,43 +1572,61 @@ bool RenderGpu(SDL_Renderer* renderer, Fonts& fonts, const std::vector<Paint>& p
             break;
         }
         case Paint::Kind::Backdrop:
+            GpuBackdrop(gpu, renderer, box);
+            break;
+        case Paint::Kind::Space:
+            GpuSpace(gpu, renderer, box, width, height);
             break;
         }
     }
     SDL_RenderSetClipRect(renderer, nullptr);
-    (void)width;
-    (void)height;
     return true;
+}
+
+bool GpuWantsAnotherFrame()
+{
+    return State().pending;
+}
+
+void SetGpuTextureBudget(std::size_t bytes)
+{
+    Gpu& gpu = State();
+    gpu.images.SetBudget(bytes);
+    gpu.glyphs.SetBudget(std::max<std::size_t>(4u << 20, bytes / 4));
+}
+
+std::size_t GpuTextureBytes()
+{
+    Gpu& gpu = State();
+    return gpu.images.Bytes() + gpu.glyphs.Bytes() + gpu.masks.Bytes() +
+           static_cast<std::size_t>(gpu.space_w) * gpu.space_h * 4 +
+           static_cast<std::size_t>(gpu.backdrop_w) * gpu.backdrop_h * 4;
+}
+
+void ReleaseGpu()
+{
+    Gpu& gpu = State();
+    gpu.images.Clear();
+    gpu.glyphs.Clear();
+    gpu.masks.Clear();
+    gpu.address_keys.clear();
+    for (auto* cache : {&gpu.corners, &gpu.shades})
+    {
+        for (auto& [_, texture] : *cache)
+            if (texture) SDL_DestroyTexture(texture);
+        cache->clear();
+    }
+    if (gpu.space) SDL_DestroyTexture(gpu.space);
+    if (gpu.backdrop) SDL_DestroyTexture(gpu.backdrop);
+    gpu.space = gpu.backdrop = nullptr;
+    gpu.space_w = gpu.space_h = gpu.backdrop_w = gpu.backdrop_h = 0;
+    gpu.renderer = nullptr;
 }
 
 bool HasTexture(const std::string& address)
 {
-    const auto found = g_address_textures.find(address);
-    return found != g_address_textures.end() && !found->second.empty();
-}
-
-SDL_Texture* AddressTexture(const std::string& address, int* width, int* height)
-{
-    const auto found = g_address_textures.find(address);
-    if (found == g_address_textures.end()) return nullptr;
-    // The largest cached texture for the address, so a draw at another size is
-    // scaled down rather than up.
-    std::string best;
-    std::size_t best_bytes = 0;
-    for (const auto& key : found->second)
-    {
-        const auto entry = g_image_textures.find(key);
-        if (entry == g_image_textures.end() || !entry->second.texture) continue;
-        if (best.empty() || entry->second.bytes > best_bytes)
-        {
-            best = key;
-            best_bytes = entry->second.bytes;
-        }
-    }
-    if (best.empty()) return nullptr;
-    g_image_textures[best].used = g_frame;
-    SDL_Texture* texture = g_image_textures[best].texture;
-    SDL_QueryTexture(texture, nullptr, nullptr, width, height);
-    return texture;
+    const auto& keys = State().address_keys;
+    const auto found = keys.find(address);
+    return found != keys.end() && !found->second.empty();
 }
 } // namespace lunaone::knulli

@@ -13,6 +13,7 @@
 #include <optional>
 #include <sstream>
 #include <stdexcept>
+#include <utility>
 
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
@@ -145,8 +146,20 @@ std::string Sha256(const std::string& data)
 
 std::string_view InstalledVersion() { return LUNAONE_VERSION; }
 
+namespace
+{
+std::string& EditionSuffix()
+{
+    static std::string suffix;
+    return suffix;
+}
+}
+
+void SetUpdateAssetSuffix(std::string suffix) { EditionSuffix() = std::move(suffix); }
+
 std::string_view UpdateAssetSuffix()
 {
+    if (!EditionSuffix().empty()) return EditionSuffix();
 #if defined(__ANDROID__)
     return "-Android-GoogleTV.apk";
 #elif defined(__APPLE__) && TARGET_OS_OSX

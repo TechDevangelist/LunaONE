@@ -7,7 +7,10 @@
 #include "bridge.hpp"
 #include "core/i18n.hpp"
 #include "core/runtime_journal.hpp"
+#include "core/update_check.hpp"
 #include "input/controller_labels.hpp"
+#include "core/playback_preferences.hpp"
+#include "ui/artwork_memory.hpp"
 #include "ui/image_cache.hpp"
 #include "ui/library_scene.hpp"
 
@@ -73,7 +76,8 @@ std::function<void(const std::string&)> play_ended;
 class Host final : public lunanx::ui::SceneHost
 {
   public:
-    Host(bool touch, bool tv, float scale, bool decoder) : touch_(touch), tv_(tv), scale_(scale), decoder_(decoder)
+    Host(bool touch, bool tv, bool portal, float scale, bool decoder)
+        : touch_(touch), tv_(tv), portal_(portal), scale_(scale), decoder_(decoder)
     {
         wake_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
         looper_ = ALooper_forThread();
@@ -163,7 +167,18 @@ class Host final : public lunanx::ui::SceneHost
     bool DecoderChoice() override { return decoder_; }
     // MediaCodec always applies the deblocking filter.
     bool DeblockingChoice() override { return false; }
+    // The library is drawn by Android's hardware renderer; off, in software
+    // (SceneView's layer type). Its pictures are bounded by the artwork cache,
+    // and the video engine follows the device (player.cpp).
+    bool GpuUiChoice() override { return true; }
+    bool ArtworkCacheChoice() override { return true; }
+    bool VideoEngineChoice() override { return true; }
     float InterfaceScale() override { return scale_; }
+    // The PS Portal edition: its built-in controls are PlayStation ones.
+    lunanx::input::ControllerFamily DefaultControllerFamily() override
+    {
+        return portal_ ? lunanx::input::ControllerFamily::PlayStation : lunanx::input::ControllerFamily::Xbox;
+    }
     bool InstallsUpdates() override { return true; }
     void InstallUpdate(const lunanx::UpdateInfo& update) override
     {
@@ -245,7 +260,7 @@ class Host final : public lunanx::ui::SceneHost
         return result;
     }
 
-    bool touch_, tv_;
+    bool touch_, tv_, portal_;
     float scale_;
     bool decoder_;
     int wake_ = -1;
@@ -283,14 +298,16 @@ bool SceneGame(const lunanx::luna::LunaClient*& client, lunanx::luna::Game& game
 }
 
 extern "C" JNIEXPORT void JNICALL Java_app_lunacore_android_SceneView_nativeCreate(
-    JNIEnv* env, jclass type, jboolean touch, jboolean tv, jfloat scale, jboolean decoder)
+    JNIEnv* env, jclass type, jboolean touch, jboolean tv, jboolean portal, jfloat scale, jboolean decoder)
 {
     try
     {
         env->GetJavaVM(&vm);
         if (!view_class) view_class = static_cast<jclass>(env->NewGlobalRef(type));
         if (scene) return;
-        host = std::make_unique<Host>(touch, tv, scale, decoder);
+        // The PS Portal edition updates from its own APK.
+        if (portal) lunanx::SetUpdateAssetSuffix("-Android-PSPortal.apk");
+        host = std::make_unique<Host>(touch, tv, portal, scale, decoder);
         scene = std::make_unique<lunanx::ui::LibraryScene>(*host);
         scene->Start();
     }
@@ -504,4 +521,27 @@ extern "C" JNIEXPORT void JNICALL Java_app_lunacore_android_SceneView_nativeForg
 {
     try { lunanx::ui::ForgetImage(Utf8(env, address)); }
     catch (const std::exception&) {}
+}
+
+// The interface's settings SceneView applies: drawn on the GPU (1) or in
+// software (0), and its pictures' budget in MB. Read again only after the
+// settings were saved.
+extern "C" JNIEXPORT jintArray JNICALL Java_app_lunacore_android_SceneView_nativeUiSettings(JNIEnv* env, jclass)
+{
+    static unsigned seen = ~0u;
+    static jint values[2] = {1, 64};
+    try
+    {
+        if (const unsigned revision = lunanx::PlaybackPreferencesRevision(); revision != seen)
+        {
+            seen = revision;
+            const auto preferences = lunanx::LoadPlaybackPreferences();
+            values[0] = preferences.ui_gpu ? 1 : 0;
+            values[1] = static_cast<jint>(lunanx::ui::CurrentArtworkBudget(preferences.artwork_cache_mb).originals >> 20);
+        }
+    }
+    catch (const std::exception&) {}
+    jintArray result = env->NewIntArray(2);
+    if (result) env->SetIntArrayRegion(result, 0, 2, values);
+    return result;
 }

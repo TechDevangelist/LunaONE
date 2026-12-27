@@ -81,6 +81,10 @@ class LunaStreamSession
     // reaching the game. The keyboard stays: as a controller, the controller
     // in hand wins (PreferController); as a keyboard, its keys still go.
     void SetControllerConnected(bool connected);
+    // The player's decoder fell behind (it dropped queued pictures, or
+    // cannot take more): the stream's bitrate ceiling comes down while it
+    // does (stream/decoder_pressure.hpp). A rejected picture counts too.
+    void ReportDecoderOverload() { decoder_overloads_.fetch_add(1, std::memory_order_relaxed); }
     // The mouse is captured and only reports movements: when the game asks for
     // it, or, with the keyboard as a controller, once a click makes the mouse
     // its right stick.
@@ -142,6 +146,7 @@ class LunaStreamSession
     bool offered_fallback_ = false;
     std::thread worker_;
     std::atomic<bool> stop_ {false};
+    std::atomic<std::uint32_t> decoder_overloads_ {0};
     std::atomic<bool> finished_ {false};
     mutable std::mutex mutex_;
     std::string error_;

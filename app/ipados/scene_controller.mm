@@ -9,6 +9,8 @@
 #include "core/i18n.hpp"
 #include "core/runtime_journal.hpp"
 #include "luna/cookie_jar.hpp"
+#include "core/playback_preferences.hpp"
+#include "ui/artwork_memory.hpp"
 #include "ui/image_cache.hpp"
 #include "ui/library_scene.hpp"
 
@@ -179,6 +181,8 @@ class Host final : public lunanx::ui::SceneHost
     bool MouseInGame() override { return false; }
     // The deblocking filter as a GPU pass after the hardware decoder.
     bool DeblockingChoice() override { return true; }
+    // The artwork caches follow the « Cache des jaquettes » setting.
+    bool ArtworkCacheChoice() override { return true; }
     // The iPhone's text 20 % larger; an iPad's screen is large enough.
     float InterfaceScale() override
     {
@@ -462,6 +466,7 @@ class Host final : public lunanx::ui::SceneHost
     // of hundreds of covers keeps only what was seen lately.
     NSCache<NSString*, UIImage*>* _images;
     NSCache<NSString*, UIImage*>* _sized;
+    unsigned _preferencesRevision;
     NSMutableSet<NSString*>* _pending;
     NSMutableSet<NSString*>* _failed;
     NSOperationQueue* _artworkQueue;
@@ -484,6 +489,7 @@ class Host final : public lunanx::ui::SceneHost
         _images.totalCostLimit = 96 << 20;
         _sized = [NSCache new];
         _sized.totalCostLimit = 64 << 20;
+        _preferencesRevision = ~0u;
         _pending = [NSMutableSet set];
         _failed = [NSMutableSet set];
         // Four pictures at once, off the interface thread.
@@ -717,6 +723,14 @@ class Host final : public lunanx::ui::SceneHost
 
 - (BOOL)imageReady:(const std::string&)address
 {
+    // The « Cache des jaquettes » setting, applied again when it was saved.
+    if (const auto revision = lunanx::PlaybackPreferencesRevision(); revision != _preferencesRevision)
+    {
+        _preferencesRevision = revision;
+        const auto budget = lunanx::ui::CurrentArtworkBudget(lunanx::LoadPlaybackPreferences().artwork_cache_mb);
+        _images.totalCostLimit = budget.originals;
+        _sized.totalCostLimit = budget.originals * 2 / 3;
+    }
     NSString* key = Text(address);
     if ([_images objectForKey:key]) return YES;
     if (address == "lunaone:logo" || address == "lunaone:mark")

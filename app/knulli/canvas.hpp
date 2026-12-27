@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // LunaONE for KNULLI handhelds: the library's paints (ui/library_scene.hpp)
-// drawn in software into an ARGB picture, which SDL then shows. Nothing here
-// depends on the handheld's graphics driver.
+// drawn on the GPU through SDL's renderer, or in software into an ARGB
+// picture that SDL then shows, for a renderer without the GPU path.
 #pragma once
 
 #include "ui/library_scene.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -125,18 +126,28 @@ void Render(Canvas& canvas, Fonts& fonts, const std::vector<lunanx::ui::Paint>& 
             const std::function<const Bitmap*(const std::string& address, int width, int height)>& image);
 
 // Draws the same paints on the GPU through SDL's renderer (OpenGL ES on the
-// handhelds), instead of rasterising them into a Canvas. Returns false when the
-// renderer cannot take it (no SDL_RenderGeometry), so the caller falls back to
-// the software Render above.
+// handhelds), instead of rasterising them into a Canvas: Kronos256's renderer
+// for the RK3566 handhelds. Returns false when the renderer cannot take it
+// (no SDL_RenderGeometry), so the caller falls back to the software Render
+// above. `width` × `height` is the whole drawing.
 bool RenderGpu(SDL_Renderer* renderer, Fonts& fonts, const std::vector<lunanx::ui::Paint>& paints,
                const std::function<const Bitmap*(const std::string& address, int width, int height)>& image,
                int width, int height);
+// Whether this SDL can draw with RenderGpu (SDL 2.0.18 or later).
+bool GpuAvailable();
+// Some pictures waited for a later frame (a few are uploaded per frame, so a
+// screen full of new covers does not stall one): draw again soon.
+bool GpuWantsAnotherFrame();
+// The budget of the picture textures; the glyphs get a quarter of it.
+void SetGpuTextureBudget(std::size_t bytes);
+// What the GPU caches hold, in bytes.
+std::size_t GpuTextureBytes();
+// Destroys every texture RenderGpu made: before the renderer goes, when its
+// device was reset, and before a game takes the screen.
+void ReleaseGpu();
 
 // Whether a texture for this address is cached, so the host can consider the
 // picture ready even after it has released the decoded one.
 bool HasTexture(const std::string& address);
-// The largest cached texture for the address (its size in *width, *height), or
-// null. The caller draws it scaled when it no longer has the decoded picture.
-SDL_Texture* AddressTexture(const std::string& address, int* width, int* height);
 
 } // namespace lunaone::knulli

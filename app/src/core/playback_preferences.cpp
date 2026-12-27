@@ -6,6 +6,7 @@
 #include "i18n.hpp"
 #include "luna/amazon_auth.hpp"
 #include "stream/video_quality_policy.hpp"
+#include "ui/artwork_memory.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -19,6 +20,8 @@ namespace
 {
 std::mutex storage_lock;
 constexpr std::array Decoders{PlaybackDecoder::Automatic, PlaybackDecoder::Hardware, PlaybackDecoder::Software};
+constexpr std::array VideoEngines{VideoEngine::Automatic, VideoEngine::Performance, VideoEngine::Compatibility};
+std::atomic<unsigned> g_revision {0};
 constexpr std::array Filters{PlaybackFilter::Off, PlaybackFilter::Standard, PlaybackFilter::Strong};
 constexpr std::array Buffers{30, 40, 60, 100};
 constexpr std::array Volumes{33, 67, 100, 133};
@@ -102,6 +105,7 @@ bool ValidPlaybackPreferences(const PlaybackPreferences& settings)
            Contains(TouchButtonOpacities, settings.keyboard_button_opacity) && Contains(TextSizes, settings.text_size) &&
            Contains(Sensitivities, settings.mouse_sensitivity) && Contains(Sensitivities, settings.stick_sensitivity) &&
            Contains(KeyboardSizes, settings.keyboard_size) && Contains(KeyboardOpacities, settings.keyboard_opacity) &&
+           Contains(ui::ArtworkCacheSizes, settings.artwork_cache_mb) && Contains(VideoEngines, settings.video_engine) &&
            settings.keyboard_x >= 0 && settings.keyboard_x <= 100 && settings.keyboard_y >= 0 &&
            settings.keyboard_y <= 100 &&
            (settings.profile == QualityProfile::None || Contains(QualityProfiles, settings.profile)) &&
@@ -115,6 +119,8 @@ namespace
 {
 std::atomic<int> device_height {0};
 std::atomic<int> device_refresh {0};
+std::mutex capability_lock;
+DecoderCapability decoder_capability;
 
 // Settings saved before the automatic mode that still hold the defaults.
 bool UntouchedVideo(const PlaybackPreferences& settings)
@@ -133,6 +139,42 @@ void SetDeviceDisplay(DeviceDisplay display)
 
 DeviceDisplay CurrentDeviceDisplay() { return {device_height.load(), device_refresh.load()}; }
 
+void SetDecoderCapability(DecoderCapability capability)
+{
+    std::lock_guard lock(capability_lock);
+    decoder_capability = capability;
+}
+
+DecoderCapability CurrentDecoderCapability()
+{
+    std::lock_guard lock(capability_lock);
+    return decoder_capability;
+}
+
+PlaybackPreferences WithinVideoEngine(PlaybackPreferences settings, DecoderCapability capability)
+{
+    if (settings.video_engine == VideoEngine::Performance) return settings;
+    if (settings.video_engine == VideoEngine::Compatibility)
+        capability = {720, 30, 10, 0, true};
+    // The highest allowed value of each list that the limit admits.
+    const auto cap = [](int value, int limit, const auto& allowed) {
+        if (limit <= 0 || value <= limit) return value;
+        int best = allowed.front();
+        for (const int candidate : allowed)
+            if (candidate <= limit) best = std::max(best, candidate);
+        return best;
+    };
+    settings.height = cap(settings.height, capability.max_height, PlaybackHeights);
+    settings.fps = cap(settings.fps, capability.max_fps, PlaybackFrameRates);
+    if (settings.fps >= 60) settings.height = cap(settings.height, capability.max_height_at_60, PlaybackHeights);
+    settings.mbps = cap(settings.mbps, capability.max_mbps, PlaybackBitrates);
+    // Holding the ceiling ignores a delay that grows: on a modest device the
+    // bitrate follows the network instead.
+    if (capability.modest && settings.priority == PlaybackPriority::Maximum)
+        settings.priority = PlaybackPriority::Automatic;
+    return settings;
+}
+
 PlaybackPreferences AutomaticVideo(PlaybackPreferences settings, DeviceDisplay display)
 {
     // 1080p at 30 FPS everywhere (720p on screens under 1000 lines, such as
@@ -146,7 +188,9 @@ PlaybackPreferences AutomaticVideo(PlaybackPreferences settings, DeviceDisplay d
     return settings;
 }
 
-PlaybackPreferences ResolvedPlaybackPreferences(const PlaybackPreferences& settings)
+namespace
+{
+PlaybackPreferences ResolvedWithoutEngine(const PlaybackPreferences& settings)
 {
     if (settings.profile != QualityProfile::None)
     {
@@ -173,6 +217,12 @@ PlaybackPreferences ResolvedPlaybackPreferences(const PlaybackPreferences& setti
     auto resolved = AutomaticVideo(settings, CurrentDeviceDisplay());
     resolved.automatic = false;
     return resolved;
+}
+}
+
+PlaybackPreferences ResolvedPlaybackPreferences(const PlaybackPreferences& settings)
+{
+    return WithinVideoEngine(ResolvedWithoutEngine(settings), CurrentDecoderCapability());
 }
 
 namespace
@@ -309,12 +359,17 @@ PlaybackPreferences LoadPlaybackPreferences()
                             // Then the face buttons as the right stick.
                             bool face_buttons = false;
                             if (file >> face_buttons) extended.face_buttons_stick = face_buttons;
-                            // Then the GPU interface switch (on when absent).
+                            // Then the GPU interface switch (on when absent),
+                            // the decoded-artwork cache (automatic when absent)
+                            // and the video engine.
                             bool ui_gpu = true;
                             if (file >> ui_gpu) extended.ui_gpu = ui_gpu;
-                            // Then the decoded-artwork cache size (48 MB when absent).
-                            int artwork_mb = 48;
-                            if (file >> artwork_mb && artwork_mb > 0) extended.artwork_cache_mb = artwork_mb;
+                            int artwork_mb = 0;
+                            if (file >> artwork_mb && Contains(ui::ArtworkCacheSizes, artwork_mb))
+                                extended.artwork_cache_mb = artwork_mb;
+                            int engine = 0;
+                            if (file >> engine && Contains(VideoEngines, static_cast<VideoEngine>(engine)))
+                                extended.video_engine = static_cast<VideoEngine>(engine);
                         }
                         else
                         {
@@ -355,9 +410,11 @@ bool SavePlaybackPreferences(const PlaybackPreferences& settings)
              << settings.mouse_sensitivity << ' ' << settings.stick_sensitivity << ' ' << settings.keyboard_size << ' '
              << settings.keyboard_opacity << ' ' << settings.keyboard_x << ' ' << settings.keyboard_y << ' '
              << settings.select_stick_clicks << ' ' << settings.select_dpad << ' ' << settings.select_face_stick << ' '
-             << settings.face_buttons_stick << ' ' << settings.ui_gpu << ' ' << settings.artwork_cache_mb << '\n';
+             << settings.face_buttons_stick << ' ' << settings.ui_gpu << ' ' << settings.artwork_cache_mb << ' '
+             << static_cast<int>(settings.video_engine) << '\n';
         if (!WriteFileAtomically(Path(), file.str())) return false;
     }
+    g_revision.fetch_add(1);
     if (!settings.language.empty()) SetUiLanguage(settings.language);
     return true;
 }
@@ -395,6 +452,8 @@ input::DisplayRequest PlaybackDisplay(const PlaybackPreferences& requested)
     return {settings.height * 16 / 9, settings.height, settings.fps, floor, bitrate, start};
 }
 
+unsigned PlaybackPreferencesRevision() { return g_revision.load(); }
+
 const char* PlaybackSectionTitle(PlaybackSection section)
 {
     switch (section)
@@ -409,7 +468,7 @@ std::vector<PlaybackChoice> PlaybackChoices(const PlaybackPreferences& settings,
                                             bool filter_choice, bool fullscreen_choice, bool touch_choice,
                                             bool keyboard_choice, bool text_size_choice, bool low_latency_choice,
                                             bool deblocking_choice, bool mouse_choice, bool gpu_ui_choice,
-                                            bool artwork_cache_choice)
+                                            bool artwork_cache_choice, bool video_engine_choice)
 {
     std::vector<PlaybackChoice> choices;
     auto section = PlaybackSection::General;
@@ -616,26 +675,41 @@ std::vector<PlaybackChoice> PlaybackChoices(const PlaybackPreferences& settings,
         std::vector<std::string>(Regions.begin(), Regions.end()), std::vector<std::string>(Regions.begin(), Regions.end()));
     numbers("Tampon audio", &PlaybackPreferences::buffer_ms, Buffers, " ms");
     toggle("Infos techniques en jeu", &PlaybackPreferences::diagnostics, "Désactivé", "Activé");
-    // The interface's drawing: the GPU where the player has one (60 fps on the
-    // RK3566), otherwise the software rasteriser.
+    // The interface, under its own heading: its drawing (the GPU where the
+    // player has one, 60 fps on the RK3566, otherwise the software
+    // rasteriser) and how much memory its decoded artwork may hold (the
+    // pictures that are drawn live on as GPU textures, so a lower value
+    // trades re-loads for memory).
+    const auto interface_rows = choices.size();
     if (gpu_ui_choice)
     {
         toggle("Interface sur le GPU", &PlaybackPreferences::ui_gpu, "Désactivé", "Activé");
         choices.back().note = Tr("Dessine l’interface avec le processeur graphique : bien plus fluide. À désactiver si l’affichage est incorrect.");
     }
-    // How much memory the decoded artwork may hold: the pictures that are drawn
-    // live on as GPU textures, so a lower value trades re-loads for memory.
     if (artwork_cache_choice)
     {
-        const std::vector<int> megabytes {24, 48, 64, 96, 128};
-        numbers("Cache des jaquettes", &PlaybackPreferences::artwork_cache_mb, megabytes, " MB");
+        std::vector<std::string> labels;
+        for (const int size : ui::ArtworkCacheSizes)
+            labels.push_back(size == 0 ? Tr("Automatique") : std::to_string(size) + Tr(" Mo"));
+        append("Cache des jaquettes", &PlaybackPreferences::artwork_cache_mb,
+               std::vector<int>(ui::ArtworkCacheSizes.begin(), ui::ArtworkCacheSizes.end()), std::move(labels));
         choices.back().note = Tr("Mémoire gardée pour les jaquettes décodées : plus la valeur est haute, moins l’interface recharge d’images en parcourant la bibliothèque.");
     }
+    for (auto row = choices.begin() + static_cast<std::ptrdiff_t>(interface_rows); row != choices.end(); ++row)
+        row->group = Tr("Interface");
     // Video optimization, under its own heading, on by default. Kronos256
     // found that both make the picture cleaner and smoother on some Anbernic
     // and RK3566 handhelds, whose decoder had them off. The deblocking filter
     // only where the decoder can skip it.
     const auto tuned = choices.size();
+    if (video_engine_choice)
+    {
+        append("Moteur vidéo", &PlaybackPreferences::video_engine,
+               std::vector<VideoEngine>(VideoEngines.begin(), VideoEngines.end()),
+               {Tr("Automatique"), Tr("Performance"), Tr("Compatibilité")});
+        choices.back().note = Tr("Automatique s’adapte à l’appareil. Performance : latence minimale. Compatibilité : "
+                                 "stabilité maximale sur les appareils anciens (720p, 30 FPS).");
+    }
     if (deblocking_choice)
     {
         toggle("Filtre de déblocage", &PlaybackPreferences::deblocking, "Désactivé", "Activé");

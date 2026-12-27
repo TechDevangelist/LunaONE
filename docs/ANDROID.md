@@ -14,6 +14,20 @@ The script builds and signs `build/android/LunaONE-Android-GoogleTV.apk` with a 
 
 Set `LUNACORE_ANDROID_NATIVE_DIR` to a local CMake build directory if the workspace is in a synced folder. The signed APK still goes to `build/android`.
 
+### PlayStation Portal edition (V2.1)
+
+```sh
+LUNAONE_ANDROID_EDITION=psportal app/android/build-apk.sh
+```
+
+This builds `LunaONE-Android-PSPortal-<version>.apk` from the same code, adding `<meta-data android:name="app.lunacore.edition" android:value="psportal" />` to the manifest. `TvUi.portal` reads it at start-up, and then:
+- the app stays in landscape;
+- the scene starts with PlayStation button names (`DefaultControllerFamily`), and a controller without a USB vendor counts as Sony's;
+- there is no on-screen controller (`touchScreen()` is false);
+- the update check looks for `-Android-PSPortal.apk` instead of `-Android-GoogleTV.apk`.
+
+The package name and signing key are the same, so either APK installs over the other and keeps the sign-in. See [PLAYSTATION.md](PLAYSTATION.md) for what is checked on a Portal.
+
 ## Test on an Android device
 
 1. Install the APK and open **LunaONE**.
@@ -89,3 +103,20 @@ The purple keyboard and the virtual gamepad's editor are drawn by the shared C++
 **Settings › Advanced settings › Video optimization › Low latency mode** is on by default. It asks MediaCodec for low-latency decoding (Android 11's `low-latency` key, and the Qualcomm, Amlogic, Exynos, MediaTek and HiSilicon vendor keys). If the decoder refuses the request, it is configured again without these keys. Turn the mode off there if a TV shows a broken picture. Android's hardware decoders always apply their deblocking filter, so Android has no row for it.
 
 **Settings › Controller › Stick sensitivity** and **Mouse sensitivity** go from 25 % to 200 % (100 % by default).
+
+### Video engine and decoder recovery (V2.1)
+
+Some phones fell behind during a game. On a Xiaomi Mi A3 (Snapdragon 665, Adreno 610, Android 11), the delay grew and the picture froze after 20 to 30 seconds. Since V2.1, LunaONE adapts the stream to what the device can decode:
+
+- **Measured, not guessed.** At start, `DeviceVideo.java` asks Android which H.264 decoder the device has and what it can sustain: hardware or software, low-latency support (Android 11+), and the sizes and frame rates it can hold (Android 10+ performance points, then the decoder's achievable frame rates). `runtime.log` records it as `device_video`. Automatic quality then stays within what was measured, for example 720p when 1080p at 30 FPS is not reached, or 30 FPS when 60 FPS is not.
+- **Settings › Advanced settings › Video optimization › Video engine**:
+  - **Automatic** (default) uses the measured limits, and sends low-latency keys only to the decoder's own vendor (Qualcomm, Amlogic, Exynos, MediaTek or HiSilicon, from its name).
+  - **Performance** keeps the chosen quality, sends every low-latency key, and asks the decoder to run at full speed (`operating-rate`, `priority`).
+  - **Compatibility** asks for at most 720p at 30 FPS and 10 Mbit/s, and uses the decoder's standard mode without any low-latency key. It suits old Qualcomm and MediaTek chips.
+- **Bounded queue.** Pictures wait for the decoder in a queue limited in time (160 ms) and size (8 MB). When it is full, LunaONE drops what is late and asks Luna for a new full picture, instead of letting the delay grow.
+- **Less bitrate when the decoder falls behind.** Each time the decoder cannot keep up, LunaONE lowers the bitrate it asks Luna for by a quarter, at most every 4 seconds and down to a quarter of the maximum. After 20 seconds without trouble, it raises it again by a tenth every 10 seconds. In **Maximum** quality mode, the bitrate request also drops when the network delay keeps growing.
+- **Recovery from a stalled decoder.** If the decoder stops giving pictures for 2.5 seconds (4 seconds before the first one), or refuses input, LunaONE restarts it in safer steps: first its standard mode, then Android's software decoder. It does this at most 4 times per game, and `runtime.log` shows `video_decoder_restart`.
+- **Learned per device.** A game that ended with decoder trouble lowers the next game's limits one step (1080p 30 FPS at 20 Mbit/s, then 720p 30 FPS at 15 Mbit/s, then 10 Mbit/s with the standard mode). Three clean games of 2 minutes or more raise them one step again. The history is kept in `decoder_history.txt`.
+- **Memory.** The interface's pictures follow **Settings › Advanced settings › Interface › Artwork cache**: **Automatic** picks from the device's memory. They are released when a game starts or when Android asks for memory. **Interface on the GPU** (on by default) uses Android's hardware drawing; off, the interface is drawn in software.
+
+Recent devices are not slowed down: on a device that measures 1080p at 60 FPS, Automatic gives the same stream as before.

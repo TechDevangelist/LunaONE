@@ -8,7 +8,15 @@ apk_dir=${1:-"$project_dir/build/android"}
 mkdir -p "$apk_dir"
 apk_dir=$(cd "$apk_dir" && pwd)
 native_dir=${LUNACORE_ANDROID_NATIVE_DIR:-"$apk_dir/native"}
-app_version=2.0.3
+app_version=2.1
+# LUNAONE_ANDROID_EDITION=psportal builds the PlayStation Portal APK: the same
+# app, with a manifest flag that MainActivity reads (TvUi.portal).
+edition=${LUNAONE_ANDROID_EDITION:-}
+case "$edition" in
+    "") edition_name=GoogleTV ;;
+    psportal) edition_name=PSPortal ;;
+    *) printf 'Unknown LUNAONE_ANDROID_EDITION %s (psportal)\n' "$edition" >&2; exit 1 ;;
+esac
 
 : "${ANDROID_HOME:?Set ANDROID_HOME to the Android SDK directory}"
 : "${JAVA_HOME:?Set JAVA_HOME to a JDK 17 directory}"
@@ -41,9 +49,17 @@ for abi in arm64-v8a armeabi-v7a; do
 done
 
 mkdir -p "$package_dir/generated"
+manifest="$android_source/AndroidManifest.xml"
+if [[ -n "$edition" ]]; then
+    manifest="$package_dir/AndroidManifest.xml"
+    awk -v edition="$edition" '$0 == "    </application>" {
+        print "        <meta-data android:name=\"app.lunacore.edition\" android:value=\"" edition "\" />" } { print }' \
+        "$android_source/AndroidManifest.xml" > "$manifest"
+    grep -q 'app.lunacore.edition' "$manifest"
+fi
 "$build_tools/aapt2" compile --dir "$android_source/res" -o "$package_dir/resources.zip"
-"$build_tools/aapt2" link -I "$platform" --manifest "$android_source/AndroidManifest.xml" \
-    --min-sdk-version 26 --target-sdk-version 35 --version-code 27 --version-name "$app_version" --debug-mode \
+"$build_tools/aapt2" link -I "$platform" --manifest "$manifest" \
+    --min-sdk-version 26 --target-sdk-version 35 --version-code 28 --version-name "$app_version" --debug-mode \
     --java "$package_dir/generated" -o "$package_dir/base.apk" "$package_dir/resources.zip"
 sources=("$android_source"/java/app/lunacore/android/*.java "$package_dir/generated/app/lunacore/android/R.java")
 "$JAVA_HOME/bin/javac" -encoding UTF-8 --release 17 -classpath "$platform" \
@@ -59,7 +75,7 @@ if [[ ! -f "$debug_key" ]]; then
     "$JAVA_HOME/bin/keytool" -genkeypair -keystore "$debug_key" -storepass android -keypass android \
         -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname 'CN=LunaCore Android Debug'
 fi
-apk_name="LunaONE-Android-GoogleTV-$app_version.apk"
+apk_name="LunaONE-Android-$edition_name-$app_version.apk"
 "$build_tools/apksigner" sign --ks "$debug_key" --ks-pass pass:android --out "$package_dir/$apk_name" \
     "$package_dir/aligned.apk"
 "$build_tools/apksigner" verify --verbose "$package_dir/$apk_name"
