@@ -40,7 +40,7 @@ Play the way you like:
 | Windows 10/11 | `LunaONE-V2.1-Windows-x64.zip` or `LunaONE-V2.1-Windows-arm64.zip` |
 | Linux (ARM64) | `LunaONE-V2.1-Linux-Alpine-arm64.tar.gz` |
 | FreeBSD 14.4+ and 15 | `LunaONE-V2.1-FreeBSD-amd64.tar.gz` or `LunaONE-V2.1-FreeBSD-aarch64.tar.gz` |
-| Android 8+, Google TV | `LunaONE-V2.1-Android-GoogleTV.apk` |
+| Android 8+ phones and tablets, Google TV | `LunaONE-V2.1-GoogleDevices-Android-GoogleTV.apk` |
 | PlayStation Portal (Android edition for the Portal) | `LunaONE-V2.1-Android-PSPortal.apk`, see [docs/PLAYSTATION.md](docs/PLAYSTATION.md) |
 | iPhone and iPad (iOS 17+) | `LunaONE-V2.1-iOS-unsigned.ipa`, installed with AltStore or Sideloadly |
 | Linux handhelds: Anbernic with KNULLI, ROCKNIX and others (aarch64) | `LunaONE-V2.1-KNULLI-aarch64.zip`, see [docs/KNULLI.md](docs/KNULLI.md) |

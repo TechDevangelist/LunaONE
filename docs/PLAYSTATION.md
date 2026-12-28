@@ -12,7 +12,7 @@
 
 Everything else is the regular Android app: the same package (`app.lunacore.android`), signature and settings. The V2.1 video engine measures the hardware decoder and picks a resolution and frame rate it can hold ([docs/ANDROID.md](ANDROID.md#video-engine-and-decoder-recovery-v21)).
 
-**Installing it.** A PlayStation Portal as sold does not install Android apps: Sony's launcher only offers Remote Play and cloud streaming. The APK installs with `adb install` on a Portal that accepts apps, and on any Android 8+ device. On a phone or a tablet, the regular `-Android-GoogleTV.apk` is the better choice: it turns with the screen and has the on-screen controller.
+**Installing it.** A PlayStation Portal as sold does not install Android apps: Sony's launcher only offers Remote Play and cloud streaming. The APK installs with `adb install` on a Portal that accepts apps, and on any Android 8+ device. On a phone or a tablet, the regular `LunaONE-V2.1-GoogleDevices-Android-GoogleTV.apk` is the better choice: it turns with the screen and has the on-screen controller.
 
 **Where Portal homebrew stands:**
 - [qLiteOut](https://onejailbreak.com/blog/ps-portal-jailbreak-scene-advances-with-8-0-0-root-and-steam-streaming/) gives temporary root and wireless ADB. It only works on older firmware, needs an ESP32-C3 board, and its root is lost at reboot.
